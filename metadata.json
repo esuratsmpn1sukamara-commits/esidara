@@ -1,0 +1,6 @@
+{
+  "name": "E-SIDARA SMPN 1 Sukamara",
+  "description": "Elektronik Sistem Informasi Dokumen dan Arsip SMPN 1 Sukamara untuk pengelolaan surat masuk, surat keluar, agenda persuratan, arsip digital, pelacakan dokumen, dan pelaporan resmi.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
