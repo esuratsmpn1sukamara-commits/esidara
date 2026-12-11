@@ -225,7 +225,7 @@ export function ArchivesView({
             type="text"
             value={classification}
             onChange={(e) => setClassification(e.target.value)}
-            placeholder="Kode klasifikasi (cth: 421.3)"
+            placeholder="Kode klasifikasi (cth: UMUM / SARPRAS)"
             className="px-3 py-2 text-xs font-mono-num border border-[#D4E3F3] rounded-xl bg-white"
           />
 
@@ -368,7 +368,16 @@ export function ArchivesView({
                         {item.file_name && permissions.download && (
                           <button
                             type="button"
-                            onClick={() => triggerDocumentDownload(letterType, item.letter_id, item.file_name)}
+                            onClick={async () => {
+                              try {
+                                await triggerDocumentDownload(letterType, item.letter_id, item.file_name);
+                              } catch (err: unknown) {
+                                onNotify(
+                                  err instanceof Error ? err.message : 'Gagal mengunduh file arsip.',
+                                  'error'
+                                );
+                              }
+                            }}
                             title="Unduh File Asli"
                             className="p-1.5 text-slate-600 hover:text-[#0B3B8C] hover:bg-[#EFF6FF] rounded-lg cursor-pointer"
                           >
@@ -451,7 +460,7 @@ export function ArchivesView({
                     type="text"
                     value={formClass}
                     onChange={(e) => setFormClass(e.target.value)}
-                    placeholder="421.3"
+                    placeholder="Contoh: UMUM / SARPRAS"
                     className="w-full px-3 py-2 text-xs font-mono-num border border-[#D4E3F3] rounded-xl"
                   />
                 </div>

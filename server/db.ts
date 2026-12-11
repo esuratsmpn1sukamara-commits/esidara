@@ -526,7 +526,7 @@ export function formatSequencePattern(
     .replaceAll('{NO4}', String(seq).padStart(4, '0'))
     .replaceAll('{NO3}', String(seq).padStart(3, '0'))
     .replaceAll('{NO}', String(seq))
-    .replaceAll('{KODE}', categoryCode || '421.3')
+    .replaceAll('{KODE}', categoryCode || 'SMPN1')
     .replaceAll('{BULAN_ROMAWI}', roman)
     .replaceAll('{BULAN}', monthNum)
     .replaceAll('{TAHUN}', year);
@@ -547,7 +547,7 @@ export function generateNextIncomingAgenda(dateStr: string): string {
   return candidate;
 }
 
-export function generateNextOutgoingNumbers(dateStr: string, categoryCode = '421.3'): {
+export function generateNextOutgoingNumbers(dateStr: string, categoryCode = 'SMPN1'): {
   agendaNumber: string;
   letterNumber: string;
 } {

@@ -331,6 +331,7 @@ correspondenceRouter.post(
   requirePermission('incoming_letters', 'create'),
   docUpload.single('file'),
   (req: AuthedRequest, res) => {
+    let uploaded: ReturnType<typeof validateAndPersistUpload> = null;
     try {
       const letterNumber = String(req.body?.letter_number || '').trim();
       const letterDate = String(req.body?.letter_date || '').trim();
@@ -355,7 +356,7 @@ correspondenceRouter.post(
         return;
       }
 
-      const uploaded = validateAndPersistUpload(req.file);
+      uploaded = validateAndPersistUpload(req.file);
       const requestedAgenda = String(req.body?.agenda_number || '').trim();
       const agendaNumber = requestedAgenda || generateNextIncomingAgenda(receivedDate);
 
@@ -459,8 +460,12 @@ correspondenceRouter.post(
 
       res.status(201).json({ item: created });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan surat masuk.';
-      res.status(400).json({ error: msg });
+      if (uploaded) safeUnlinkDoc(uploaded.file_path);
+      const rawMsg = err instanceof Error ? err.message : '';
+      const msg = rawMsg.includes('UNIQUE constraint')
+        ? 'Nomor agenda atau kode arsip surat masuk sudah digunakan.'
+        : rawMsg || 'Gagal menyimpan surat masuk.';
+      res.status(rawMsg.includes('UNIQUE constraint') ? 409 : 400).json({ error: msg });
     }
   }
 );
@@ -471,6 +476,7 @@ correspondenceRouter.put(
   requirePermission('incoming_letters', 'edit'),
   docUpload.single('file'),
   (req: AuthedRequest, res) => {
+    let uploaded: ReturnType<typeof validateAndPersistUpload> = null;
     try {
       const id = Number(req.params.id);
       const existing = db.prepare(`SELECT * FROM incoming_letters WHERE id = ?`).get(id) as
@@ -521,7 +527,7 @@ correspondenceRouter.put(
         return;
       }
 
-      const uploaded = validateAndPersistUpload(req.file);
+      uploaded = validateAndPersistUpload(req.file);
       const nextFilePath = uploaded ? uploaded.file_path : existing.file_path;
       const nextFileName = uploaded ? uploaded.file_name : existing.file_name;
       const nextFileMime = uploaded ? uploaded.file_mime : existing.file_mime;
@@ -618,8 +624,12 @@ correspondenceRouter.put(
 
       res.json({ item: updated });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal memperbarui surat masuk.';
-      res.status(400).json({ error: msg });
+      if (uploaded) safeUnlinkDoc(uploaded.file_path);
+      const rawMsg = err instanceof Error ? err.message : '';
+      const msg = rawMsg.includes('UNIQUE constraint')
+        ? 'Nomor agenda surat masuk sudah digunakan oleh surat lain.'
+        : rawMsg || 'Gagal memperbarui surat masuk.';
+      res.status(rawMsg.includes('UNIQUE constraint') ? 409 : 400).json({ error: msg });
     }
   }
 );
@@ -769,6 +779,7 @@ correspondenceRouter.post(
   requirePermission('outgoing_letters', 'create'),
   docUpload.single('file'),
   (req: AuthedRequest, res) => {
+    let uploaded: ReturnType<typeof validateAndPersistUpload> = null;
     try {
       const letterDate = String(req.body?.letter_date || '').trim() || new Date().toISOString().slice(0, 10);
       const recipient = String(req.body?.recipient || '').trim();
@@ -801,7 +812,7 @@ correspondenceRouter.post(
       const letterNumber = String(req.body?.letter_number || '').trim() || autoNums.letterNumber;
       const agendaNumber = String(req.body?.agenda_number || '').trim() || autoNums.agendaNumber;
 
-      const uploaded = validateAndPersistUpload(req.file);
+      uploaded = validateAndPersistUpload(req.file);
 
       const dup = db
         .prepare(`SELECT 1 FROM outgoing_letters WHERE letter_number = ? OR agenda_number = ?`)
@@ -896,8 +907,12 @@ correspondenceRouter.post(
 
       res.status(201).json({ item: created });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal menyimpan surat keluar.';
-      res.status(400).json({ error: msg });
+      if (uploaded) safeUnlinkDoc(uploaded.file_path);
+      const rawMsg = err instanceof Error ? err.message : '';
+      const msg = rawMsg.includes('UNIQUE constraint')
+        ? 'Nomor surat atau nomor agenda keluar sudah terdaftar.'
+        : rawMsg || 'Gagal menyimpan surat keluar.';
+      res.status(rawMsg.includes('UNIQUE constraint') ? 409 : 400).json({ error: msg });
     }
   }
 );
@@ -908,6 +923,7 @@ correspondenceRouter.put(
   requirePermission('outgoing_letters', 'edit'),
   docUpload.single('file'),
   (req: AuthedRequest, res) => {
+    let uploaded: ReturnType<typeof validateAndPersistUpload> = null;
     try {
       const id = Number(req.params.id);
       const existing = db.prepare(`SELECT * FROM outgoing_letters WHERE id = ?`).get(id) as
@@ -957,7 +973,7 @@ correspondenceRouter.put(
         return;
       }
 
-      const uploaded = validateAndPersistUpload(req.file);
+      uploaded = validateAndPersistUpload(req.file);
       const nextFilePath = uploaded ? uploaded.file_path : existing.file_path;
       const nextFileName = uploaded ? uploaded.file_name : existing.file_name;
       const nextFileMime = uploaded ? uploaded.file_mime : existing.file_mime;
@@ -1052,8 +1068,12 @@ correspondenceRouter.put(
 
       res.json({ item: updated });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'Gagal memperbarui surat keluar.';
-      res.status(400).json({ error: msg });
+      if (uploaded) safeUnlinkDoc(uploaded.file_path);
+      const rawMsg = err instanceof Error ? err.message : '';
+      const msg = rawMsg.includes('UNIQUE constraint')
+        ? 'Nomor surat atau nomor agenda keluar sudah digunakan surat lain.'
+        : rawMsg || 'Gagal memperbarui surat keluar.';
+      res.status(rawMsg.includes('UNIQUE constraint') ? 409 : 400).json({ error: msg });
     }
   }
 );
@@ -1265,6 +1285,7 @@ correspondenceRouter.get('/archives', requireAuth, (req: AuthedRequest, res) => 
 });
 
 correspondenceRouter.put('/archives/:id', requireAuth, docUpload.single('file'), (req: AuthedRequest, res) => {
+  let uploaded: ReturnType<typeof validateAndPersistUpload> = null;
   try {
     const id = Number(req.params.id);
     const existing = db.prepare(`SELECT * FROM document_archives WHERE id = ?`).get(id) as
@@ -1299,7 +1320,7 @@ correspondenceRouter.put('/archives/:id', requireAuth, docUpload.single('file'),
     const retentionYears = Math.min(50, Math.max(1, Number(req.body?.retention_years) || 5));
     const notes = String(req.body?.notes ?? '').trim();
 
-    const uploaded = validateAndPersistUpload(req.file);
+    uploaded = validateAndPersistUpload(req.file);
     const nextFilePath = uploaded ? uploaded.file_path : existing.file_path;
     const nextFileName = uploaded ? uploaded.file_name : existing.file_name;
     const nextFileMime = uploaded ? uploaded.file_mime : existing.file_mime;
@@ -1357,6 +1378,7 @@ correspondenceRouter.put('/archives/:id', requireAuth, docUpload.single('file'),
 
     res.json({ ok: true });
   } catch (err: unknown) {
+    if (uploaded) safeUnlinkDoc(uploaded.file_path);
     const msg = err instanceof Error ? err.message : 'Gagal memperbarui data arsip.';
     res.status(400).json({ error: msg });
   }

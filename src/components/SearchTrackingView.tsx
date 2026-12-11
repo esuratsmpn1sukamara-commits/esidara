@@ -330,9 +330,16 @@ export function SearchTrackingView({
                         {row.file_name && permissions.download && (
                           <button
                             type="button"
-                            onClick={() =>
-                              triggerDocumentDownload(row.letter_type, row.letter_id, row.file_name)
-                            }
+                            onClick={async () => {
+                              try {
+                                await triggerDocumentDownload(row.letter_type, row.letter_id, row.file_name);
+                              } catch (err: unknown) {
+                                onNotify(
+                                  err instanceof Error ? err.message : 'Gagal mengunduh file lampiran.',
+                                  'error'
+                                );
+                              }
+                            }}
                             title="Unduh File Asli"
                             className="p-1.5 text-slate-600 hover:text-[#0B3B8C] hover:bg-[#EFF6FF] rounded-lg cursor-pointer"
                           >
@@ -454,9 +461,20 @@ export function SearchTrackingView({
               {selected.file_name && permissions.download && (
                 <button
                   type="button"
-                  onClick={() =>
-                    triggerDocumentDownload(selected.letter_type, selected.letter_id, selected.file_name)
-                  }
+                  onClick={async () => {
+                    try {
+                      await triggerDocumentDownload(
+                        selected.letter_type,
+                        selected.letter_id,
+                        selected.file_name
+                      );
+                    } catch (err: unknown) {
+                      onNotify(
+                        err instanceof Error ? err.message : 'Gagal mengunduh file lampiran.',
+                        'error'
+                      );
+                    }
+                  }}
                   className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0B3B8C] bg-white border border-[#D4E3F3] rounded-xl cursor-pointer"
                 >
                   <Download className="w-3.5 h-3.5" />

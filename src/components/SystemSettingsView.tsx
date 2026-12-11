@@ -25,9 +25,11 @@ interface SystemSettingsViewProps {
   appSettings: AppSettings;
   categories: LetterCategory[];
   canEditSystem: boolean;
+  canViewLogs: boolean;
   onUserUpdated: (user: UserProfile) => void;
   onAppSettingsUpdated: (settings: AppSettings) => void;
   onCategoriesChanged: () => Promise<void>;
+  onAfterRestore?: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error') => void;
 }
 
@@ -37,17 +39,30 @@ export function SystemSettingsView({
   appSettings,
   categories,
   canEditSystem,
+  canViewLogs,
   onUserUpdated,
   onAppSettingsUpdated,
   onCategoriesChanged,
+  onAfterRestore,
   onNotify,
 }: SystemSettingsViewProps) {
-  const [tab, setTab] = useState<'profile' | 'config' | 'categories' | 'backup' | 'logs'>(initialTab);
+  const resolveAllowedTab = (
+    requested: 'profile' | 'config' | 'categories' | 'backup' | 'logs'
+  ): 'profile' | 'config' | 'categories' | 'backup' | 'logs' => {
+    if (requested === 'logs' && !canViewLogs) return 'profile';
+    if ((requested === 'config' || requested === 'categories') && !canEditSystem) return 'profile';
+    if (requested === 'backup' && currentUser.role_code !== 'super_admin') return 'profile';
+    return requested;
+  };
+
+  const [tab, setTab] = useState<'profile' | 'config' | 'categories' | 'backup' | 'logs'>(() =>
+    resolveAllowedTab(initialTab)
+  );
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    setTab(initialTab);
-  }, [initialTab]);
+    setTab(resolveAllowedTab(initialTab));
+  }, [initialTab, canViewLogs, canEditSystem, currentUser.role_code]);
 
   // Profile & password
   const [pName, setPName] = useState(currentUser.full_name);
@@ -94,8 +109,8 @@ export function SystemSettingsView({
   }, [logPage, logQ]);
 
   useEffect(() => {
-    if (tab === 'logs') loadLogs();
-  }, [tab, loadLogs]);
+    if (tab === 'logs' && canViewLogs) loadLogs();
+  }, [tab, canViewLogs, loadLogs]);
 
   const handleSaveProfile = async (e: FormEvent) => {
     e.preventDefault();
@@ -220,6 +235,7 @@ export function SystemSettingsView({
         body: JSON.stringify(parsed),
       });
       await onCategoriesChanged();
+      if (onAfterRestore) await onAfterRestore();
       onNotify('Pemulihan database berhasil dilakukan.');
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'Gagal memulihkan file backup.', 'error');
@@ -247,7 +263,7 @@ export function SystemSettingsView({
             { id: 'config', label: 'Penomoran & Upload', icon: Settings, show: canEditSystem },
             { id: 'categories', label: 'Kategori Surat', icon: Tag, show: canEditSystem },
             { id: 'backup', label: 'Backup & Pemulihan', icon: Database, show: isSuperAdmin },
-            { id: 'logs', label: 'Riwayat Aktivitas', icon: Activity, show: true },
+            { id: 'logs', label: 'Riwayat Aktivitas', icon: Activity, show: canViewLogs },
           ] as const
         )
           .filter((t) => t.show)

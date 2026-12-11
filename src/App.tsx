@@ -159,20 +159,22 @@ export default function App() {
     document.title = `${appSettings.app_name} — ${school.school_name}`;
   }, [appSettings.logo_app_url, appSettings.app_name, school.school_name]);
 
+  const refreshPublicBootstrap = useCallback(async () => {
+    try {
+      const res = await apiRequest<BootstrapResponse>('/api/public/bootstrap');
+      setNeedsInitialSetup(res.needsInitialSetup);
+      if (res.appSettings) setAppSettings(res.appSettings);
+      if (res.school) setSchool((prev) => ({ ...prev, ...res.school }));
+      if (Array.isArray(res.loginSlides)) setLoginSlides(res.loginSlides);
+    } catch (err) {
+      console.error('Bootstrap failed:', err);
+    }
+  }, []);
+
   // Initial public bootstrap
   useEffect(() => {
-    apiRequest<BootstrapResponse>('/api/public/bootstrap')
-      .then((res) => {
-        setNeedsInitialSetup(res.needsInitialSetup);
-        if (res.appSettings) setAppSettings(res.appSettings);
-        if (res.school) setSchool((prev) => ({ ...prev, ...res.school }));
-        if (Array.isArray(res.loginSlides)) setLoginSlides(res.loginSlides);
-      })
-      .catch((err) => {
-        console.error('Bootstrap failed:', err);
-      })
-      .finally(() => setBootstrapping(false));
-  }, []);
+    refreshPublicBootstrap().finally(() => setBootstrapping(false));
+  }, [refreshPublicBootstrap]);
 
   const loadWorkspaceData = useCallback(async () => {
     try {
@@ -224,8 +226,10 @@ export default function App() {
     }
     setAuthToken(null);
     setSession(null);
+    setActiveMenu('dashboard');
     setProfileOpen(false);
     setNotifOpen(false);
+    await refreshPublicBootstrap();
   };
 
   const hasPerm = (menu: MenuKey, action: 'view' | 'create' | 'edit' | 'delete' | 'print' | 'download' = 'view') => {
@@ -301,7 +305,32 @@ export default function App() {
     },
   ];
 
+  const canAccessMenu = (key: MenuKey): boolean => {
+    if (key === 'login_slides') return session.user.role_code === 'super_admin';
+    if (key === 'system_settings') return true;
+    return hasPerm(key, 'view');
+  };
+
+  const getDocumentActions = (letterType: 'incoming' | 'outgoing') => {
+    const primaryKey: MenuKey = letterType === 'incoming' ? 'incoming_letters' : 'outgoing_letters';
+    const archiveKey: MenuKey = letterType === 'incoming' ? 'archive_incoming' : 'archive_outgoing';
+    return {
+      canDownload:
+        hasPerm(primaryKey, 'download') ||
+        hasPerm(archiveKey, 'download') ||
+        hasPerm('search_tracking', 'download'),
+      canPrint:
+        hasPerm(primaryKey, 'print') ||
+        hasPerm(archiveKey, 'print') ||
+        hasPerm('search_tracking', 'print'),
+    };
+  };
+
   const handleSelectNav = (key: MenuKey) => {
+    if (!canAccessMenu(key)) {
+      notify('Anda tidak memiliki hak akses untuk membuka menu tersebut.', 'error');
+      return;
+    }
     if (key === 'activity_logs') {
       setSystemInitialTab('logs');
     } else if (key === 'system_settings') {
@@ -459,53 +488,55 @@ export default function App() {
                 <span>{formatHariTanggalID()}</span>
               </div>
 
-              {/* Notifications dropdown */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !notifOpen;
-                    setNotifOpen(next);
-                    setProfileOpen(false);
-                    if (next) loadNotifications();
-                  }}
-                  aria-label="Notifikasi Aktivitas"
-                  className="p-2 text-slate-600 hover:text-[#0B3B8C] hover:bg-[#EFF6FF] rounded-xl transition-colors cursor-pointer"
-                >
-                  <Bell className="w-4 h-4" />
-                </button>
+              {/* Notifications dropdown (only for roles permitted to view activity logs) */}
+              {hasPerm('activity_logs', 'view') && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !notifOpen;
+                      setNotifOpen(next);
+                      setProfileOpen(false);
+                      if (next) loadNotifications();
+                    }}
+                    aria-label="Notifikasi Aktivitas"
+                    className="p-2 text-slate-600 hover:text-[#0B3B8C] hover:bg-[#EFF6FF] rounded-xl transition-colors cursor-pointer"
+                  >
+                    <Bell className="w-4 h-4" />
+                  </button>
 
-                {notifOpen && (
-                  <div className="absolute right-0 mt-2 w-80 bg-white rounded-2xl border border-[#DCE8F5] shadow-xl overflow-hidden z-40">
-                    <div className="px-4 py-3 border-b border-[#E6EEF8] bg-[#F8FBFF] flex items-center justify-between">
-                      <span className="text-xs font-bold text-[#0B2A5B]">Notifikasi Aktivitas</span>
-                      <button
-                        type="button"
-                        onClick={() => handleSelectNav('activity_logs')}
-                        className="text-[11px] font-semibold text-[#0284C7] hover:underline cursor-pointer"
-                      >
-                        Lihat Riwayat
-                      </button>
+                  {notifOpen && (
+                    <div className="absolute right-0 mt-2 w-80 bg-white rounded-2xl border border-[#DCE8F5] shadow-xl overflow-hidden z-40">
+                      <div className="px-4 py-3 border-b border-[#E6EEF8] bg-[#F8FBFF] flex items-center justify-between">
+                        <span className="text-xs font-bold text-[#0B2A5B]">Notifikasi Aktivitas</span>
+                        <button
+                          type="button"
+                          onClick={() => handleSelectNav('activity_logs')}
+                          className="text-[11px] font-semibold text-[#0284C7] hover:underline cursor-pointer"
+                        >
+                          Lihat Riwayat
+                        </button>
+                      </div>
+                      <div className="max-h-72 overflow-y-auto divide-y divide-[#EEF4FA]">
+                        {recentNotifs.length === 0 ? (
+                          <p className="p-4 text-xs text-slate-400 text-center">
+                            Belum ada notifikasi terbaru.
+                          </p>
+                        ) : (
+                          recentNotifs.map((n) => (
+                            <div key={n.id} className="px-4 py-3 text-xs">
+                              <p className="text-[#0F2442] font-medium leading-snug">{n.description}</p>
+                              <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
+                                {n.user_name} · {formatDateTimeID(n.created_at)}
+                              </p>
+                            </div>
+                          ))
+                        )}
+                      </div>
                     </div>
-                    <div className="max-h-72 overflow-y-auto divide-y divide-[#EEF4FA]">
-                      {recentNotifs.length === 0 ? (
-                        <p className="p-4 text-xs text-slate-400 text-center">
-                          Belum ada notifikasi terbaru.
-                        </p>
-                      ) : (
-                        recentNotifs.map((n) => (
-                          <div key={n.id} className="px-4 py-3 text-xs">
-                            <p className="text-[#0F2442] font-medium leading-snug">{n.description}</p>
-                            <p className="text-[11px] text-slate-500 mt-1 tabular-nums">
-                              {n.user_name} · {formatDateTimeID(n.created_at)}
-                            </p>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  </div>
-                )}
-              </div>
+                  )}
+                </div>
+              )}
 
               {/* User Profile dropdown */}
               <div className="relative">
@@ -568,6 +599,8 @@ export default function App() {
                 onPreviewDocument={setPreviewTarget}
                 canCreateIncoming={hasPerm('incoming_letters', 'create')}
                 canCreateOutgoing={hasPerm('outgoing_letters', 'create')}
+                canAccessMenu={canAccessMenu}
+                getDocumentActions={getDocumentActions}
               />
             )}
 
@@ -718,11 +751,13 @@ export default function App() {
                 appSettings={appSettings}
                 categories={categories}
                 canEditSystem={hasPerm('system_settings', 'edit')}
+                canViewLogs={hasPerm('activity_logs', 'view')}
                 onUserUpdated={(updatedUser) =>
                   setSession((prev) => (prev ? { ...prev, user: updatedUser } : null))
                 }
                 onAppSettingsUpdated={setAppSettings}
                 onCategoriesChanged={loadWorkspaceData}
+                onAfterRestore={refreshPublicBootstrap}
                 onNotify={notify}
               />
             )}

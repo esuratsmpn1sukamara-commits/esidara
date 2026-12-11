@@ -151,27 +151,35 @@ export function ReportsView({
   };
 
   const handleDownloadPdf = async () => {
-    await downloadOfficialReportPdf({
-      ...printPayload,
-      school,
-      appSettings,
-      fileName: `laporan-arsip-${reportType}-${new Date().toISOString().slice(0, 10)}.pdf`,
-      orientation: 'landscape',
-    });
-    onNotify('Laporan resmi PDF (A4 dengan kop setiap halaman) berhasil diunduh.');
+    try {
+      await downloadOfficialReportPdf({
+        ...printPayload,
+        school,
+        appSettings,
+        fileName: `laporan-arsip-${reportType}-${new Date().toISOString().slice(0, 10)}.pdf`,
+        orientation: 'landscape',
+      });
+      onNotify('Laporan resmi PDF (A4 dengan kop setiap halaman) berhasil diunduh.');
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengunduh laporan PDF.', 'error');
+    }
   };
 
   const handleExportExcel = async () => {
-    await exportRowsToExcel({
-      sheetName: 'Laporan Persuratan',
-      title: reportTitle,
-      periodLabel,
-      schoolName: school.school_name,
-      columns,
-      rows: mappedRows,
-      fileName: `laporan-arsip-${reportType}-${new Date().toISOString().slice(0, 10)}.xlsx`,
-    });
-    onNotify('Laporan Excel berhasil diekspor.');
+    try {
+      await exportRowsToExcel({
+        sheetName: 'Laporan Persuratan',
+        title: reportTitle,
+        periodLabel,
+        schoolName: school.school_name,
+        columns,
+        rows: mappedRows,
+        fileName: `laporan-arsip-${reportType}-${new Date().toISOString().slice(0, 10)}.xlsx`,
+      });
+      onNotify('Laporan Excel berhasil diekspor.');
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengekspor laporan Excel.', 'error');
+    }
   };
 
   return (

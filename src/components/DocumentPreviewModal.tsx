@@ -24,6 +24,7 @@ interface DocumentPreviewModalProps {
 export function DocumentPreviewModal({ target, onClose }: DocumentPreviewModalProps) {
   const [loading, setLoading] = useState(false);
   const [printing, setPrinting] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mimeType, setMimeType] = useState<string>('');
   const [imageUrl, setImageUrl] = useState<string | null>(null);
@@ -54,24 +55,28 @@ export function DocumentPreviewModal({ target, onClose }: DocumentPreviewModalPr
         if (isPdf) {
           const buffer = await blob.arrayBuffer();
           const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(buffer) });
-          const pdfDoc = await loadingTask.promise;
-          const renderedPages: string[] = [];
+          try {
+            const pdfDoc = await loadingTask.promise;
+            const renderedPages: string[] = [];
 
-          for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
-            if (!active) break;
-            const page = await pdfDoc.getPage(pageNum);
-            const viewport = page.getViewport({ scale: 1.75 });
-            const canvas = document.createElement('canvas');
-            const ctx = canvas.getContext('2d');
-            if (!ctx) continue;
-            canvas.width = Math.floor(viewport.width);
-            canvas.height = Math.floor(viewport.height);
-            await page.render({ canvasContext: ctx, viewport, canvas }).promise;
-            renderedPages.push(canvas.toDataURL('image/png'));
-          }
+            for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+              if (!active) break;
+              const page = await pdfDoc.getPage(pageNum);
+              const viewport = page.getViewport({ scale: 1.75 });
+              const canvas = document.createElement('canvas');
+              const ctx = canvas.getContext('2d');
+              if (!ctx) continue;
+              canvas.width = Math.floor(viewport.width);
+              canvas.height = Math.floor(viewport.height);
+              await page.render({ canvasContext: ctx, viewport, canvas }).promise;
+              renderedPages.push(canvas.toDataURL('image/png'));
+            }
 
-          if (active) {
-            setPdfPageImages(renderedPages);
+            if (active) {
+              setPdfPageImages(renderedPages);
+            }
+          } finally {
+            await loadingTask.destroy().catch(() => {});
           }
         } else if (isImg) {
           createdUrl = URL.createObjectURL(blob);
@@ -107,8 +112,21 @@ export function DocumentPreviewModal({ target, onClose }: DocumentPreviewModalPr
         const ok = await printImagePagesDirectly(pages, target.title);
         if (!ok) window.print();
       }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Gagal mencetak dokumen.');
     } finally {
       setPrinting(false);
+    }
+  };
+
+  const handleDownload = async () => {
+    setDownloading(true);
+    try {
+      await triggerDocumentDownload(target.letterType, target.id, target.fileName);
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : 'Gagal mengunduh dokumen asli.');
+    } finally {
+      setDownloading(false);
     }
   };
 
@@ -169,10 +187,11 @@ export function DocumentPreviewModal({ target, onClose }: DocumentPreviewModalPr
             {target.canDownload !== false && (
               <button
                 type="button"
-                onClick={() => triggerDocumentDownload(target.letterType, target.id, target.fileName)}
-                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#0B3B8C] rounded-lg hover:bg-[#082D6B] transition-colors whitespace-nowrap cursor-pointer"
+                disabled={downloading}
+                onClick={handleDownload}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-white bg-[#0B3B8C] rounded-lg hover:bg-[#082D6B] disabled:opacity-60 transition-colors whitespace-nowrap cursor-pointer"
               >
-                <Download className="w-3.5 h-3.5" />
+                {downloading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
                 Unduh Asli
               </button>
             )}
@@ -251,10 +270,11 @@ export function DocumentPreviewModal({ target, onClose }: DocumentPreviewModalPr
                 {target.canDownload !== false && (
                   <button
                     type="button"
-                    onClick={() => triggerDocumentDownload(target.letterType, target.id, target.fileName)}
-                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#0B3B8C] rounded-xl hover:bg-[#082D6B] cursor-pointer"
+                    disabled={downloading}
+                    onClick={handleDownload}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 text-sm font-semibold text-white bg-[#0B3B8C] rounded-xl hover:bg-[#082D6B] disabled:opacity-60 cursor-pointer"
                   >
-                    <Download className="w-4 h-4" />
+                    {downloading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
                     Unduh File Asli
                   </button>
                 )}

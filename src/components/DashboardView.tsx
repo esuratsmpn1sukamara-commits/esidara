@@ -30,6 +30,11 @@ interface DashboardViewProps {
   onPreviewDocument: (target: PreviewTarget) => void;
   canCreateIncoming: boolean;
   canCreateOutgoing: boolean;
+  canAccessMenu: (menu: MenuKey) => boolean;
+  getDocumentActions: (letterType: 'incoming' | 'outgoing') => {
+    canDownload: boolean;
+    canPrint: boolean;
+  };
 }
 
 export function DashboardView({
@@ -37,6 +42,8 @@ export function DashboardView({
   onPreviewDocument,
   canCreateIncoming,
   canCreateOutgoing,
+  canAccessMenu,
+  getDocumentActions,
 }: DashboardViewProps) {
   const currentYear = new Date().getFullYear();
   const [selectedYear, setSelectedYear] = useState(String(currentYear));
@@ -150,18 +157,24 @@ export function DashboardView({
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
         {kpiCards.map((card) => {
           const Icon = card.icon;
+          const allowed = canAccessMenu(card.target);
           return (
             <button
               key={card.label}
               type="button"
-              onClick={() => onNavigate(card.target)}
-              className="text-left esidara-card rounded-2xl p-5 hover:border-[#93C5FD] transition-all group cursor-pointer"
+              disabled={!allowed}
+              onClick={() => allowed && onNavigate(card.target)}
+              className={`text-left esidara-card rounded-2xl p-5 transition-all group ${
+                allowed ? 'hover:border-[#93C5FD] cursor-pointer' : 'cursor-default'
+              }`}
             >
               <div className="flex items-start justify-between gap-3">
                 <div className={`w-10 h-10 rounded-xl flex items-center justify-center ${card.accentBg}`}>
                   <Icon className="w-5 h-5" />
                 </div>
-                <ArrowUpRight className="w-4 h-4 text-slate-300 group-hover:text-[#0284C7] transition-colors" />
+                {allowed && (
+                  <ArrowUpRight className="w-4 h-4 text-slate-300 group-hover:text-[#0284C7] transition-colors" />
+                )}
               </div>
               <p className="text-xs font-medium text-slate-500 mt-4">{card.label}</p>
               <p className="text-3xl font-bold text-[#0B2A5B] mt-1 tabular-nums font-display">
@@ -294,13 +307,15 @@ export function DashboardView({
               <h3 className="text-base font-bold text-[#0B2A5B]">Aktivitas Terbaru</h3>
               <p className="text-xs text-slate-500 mt-0.5">Jejak operasional pengguna</p>
             </div>
-            <button
-              type="button"
-              onClick={() => onNavigate('activity_logs')}
-              className="text-xs font-semibold text-[#0284C7] hover:text-[#0B3B8C] whitespace-nowrap cursor-pointer"
-            >
-              Lihat Semua
-            </button>
+            {canAccessMenu('activity_logs') && (
+              <button
+                type="button"
+                onClick={() => onNavigate('activity_logs')}
+                className="text-xs font-semibold text-[#0284C7] hover:text-[#0B3B8C] whitespace-nowrap cursor-pointer"
+              >
+                Lihat Semua
+              </button>
+            )}
           </div>
 
           <div className="flex-1 divide-y divide-[#EEF4FA] overflow-y-auto max-h-[290px] pr-1">
@@ -338,13 +353,15 @@ export function DashboardView({
               Surat masuk dan surat keluar terakhir yang diinput beserta kode arsipnya.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => onNavigate('search_tracking')}
-            className="text-xs font-semibold text-[#0284C7] hover:text-[#0B3B8C] whitespace-nowrap cursor-pointer"
-          >
-            Pencarian Global
-          </button>
+          {canAccessMenu('search_tracking') && (
+            <button
+              type="button"
+              onClick={() => onNavigate('search_tracking')}
+              className="text-xs font-semibold text-[#0284C7] hover:text-[#0B3B8C] whitespace-nowrap cursor-pointer"
+            >
+              Pencarian Global
+            </button>
+          )}
         </div>
 
         <div className="overflow-x-auto">
@@ -414,14 +431,17 @@ export function DashboardView({
                       {doc.file_name ? (
                         <button
                           type="button"
-                          onClick={() =>
+                          onClick={() => {
+                            const docActions = getDocumentActions(doc.letter_type);
                             onPreviewDocument({
                               letterType: doc.letter_type,
                               id: doc.id,
                               title: `${doc.letter_number} — ${doc.subject}`,
                               fileName: doc.file_name,
-                            })
-                          }
+                              canDownload: docActions.canDownload,
+                              canPrint: docActions.canPrint,
+                            });
+                          }}
                           className="inline-flex items-center gap-1 text-xs font-medium text-[#0284C7] hover:text-[#0B3B8C] cursor-pointer"
                         >
                           <Eye className="w-3.5 h-3.5" />

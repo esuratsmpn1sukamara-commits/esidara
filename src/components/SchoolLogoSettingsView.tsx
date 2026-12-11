@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Building2, Image as ImageIcon, Loader2, Save, Upload } from 'lucide-react';
 import { apiRequest } from '../lib/api.ts';
 import type { AppSettings, SchoolSettings } from '../types/esidara.ts';
@@ -301,12 +301,15 @@ export function LogoSettingsView({
     app: appSettings.logo_app_position,
   });
   const [savingSlot, setSavingSlot] = useState<LogoSlot | null>(null);
+  const blobUrlsRef = useRef<Partial<Record<LogoSlot, string>>>({});
+  const filesRef = useRef(files);
+  filesRef.current = files;
 
   useEffect(() => {
     setPreviews((prev) => ({
-      kabupaten: files.kabupaten ? prev.kabupaten : appSettings.logo_kabupaten_url,
-      school: files.school ? prev.school : appSettings.logo_school_url,
-      app: files.app ? prev.app : appSettings.logo_app_url,
+      kabupaten: filesRef.current.kabupaten ? prev.kabupaten : appSettings.logo_kabupaten_url,
+      school: filesRef.current.school ? prev.school : appSettings.logo_school_url,
+      app: filesRef.current.app ? prev.app : appSettings.logo_app_url,
     }));
     setSizes({
       kabupaten: appSettings.logo_kabupaten_size,
@@ -318,13 +321,34 @@ export function LogoSettingsView({
       school: appSettings.logo_school_position,
       app: appSettings.logo_app_position,
     });
-  }, [appSettings, files]);
+  }, [appSettings]);
+
+  useEffect(() => {
+    return () => {
+      Object.values(blobUrlsRef.current).forEach((url) => {
+        if (url) URL.revokeObjectURL(url);
+      });
+    };
+  }, []);
 
   const handleSelectFile = (slot: LogoSlot, file: File | null) => {
+    if (blobUrlsRef.current[slot]) {
+      URL.revokeObjectURL(blobUrlsRef.current[slot]!);
+      delete blobUrlsRef.current[slot];
+    }
     setFiles((prev) => ({ ...prev, [slot]: file }));
     if (file) {
       const url = URL.createObjectURL(file);
+      blobUrlsRef.current[slot] = url;
       setPreviews((prev) => ({ ...prev, [slot]: url }));
+    } else {
+      const serverUrl =
+        slot === 'kabupaten'
+          ? appSettings.logo_kabupaten_url
+          : slot === 'school'
+          ? appSettings.logo_school_url
+          : appSettings.logo_app_url;
+      setPreviews((prev) => ({ ...prev, [slot]: serverUrl }));
     }
   };
 

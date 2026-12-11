@@ -139,45 +139,57 @@ export function AgendasView({
   ];
 
   const handlePrint = async () => {
-    const all = await fetchAllFilteredForExport();
-    const meta = getReportMeta();
-    onPrintData({
-      title: meta.title,
-      periodLabel: meta.periodLabel,
-      columns,
-      rows: mapRows(all),
-    });
+    try {
+      const all = await fetchAllFilteredForExport();
+      const meta = getReportMeta();
+      onPrintData({
+        title: meta.title,
+        periodLabel: meta.periodLabel,
+        columns,
+        rows: mapRows(all),
+      });
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal menyiapkan cetak agenda.', 'error');
+    }
   };
 
   const handleDownloadPdf = async () => {
-    const all = await fetchAllFilteredForExport();
-    const meta = getReportMeta();
-    await downloadOfficialReportPdf({
-      title: meta.title,
-      periodLabel: meta.periodLabel,
-      columns,
-      rows: mapRows(all),
-      school,
-      appSettings,
-      fileName: `agenda-persuratan-${typeFilter}-${new Date().toISOString().slice(0, 10)}.pdf`,
-      orientation: 'landscape',
-    });
-    onNotify('Agenda PDF berhasil diunduh.');
+    try {
+      const all = await fetchAllFilteredForExport();
+      const meta = getReportMeta();
+      await downloadOfficialReportPdf({
+        title: meta.title,
+        periodLabel: meta.periodLabel,
+        columns,
+        rows: mapRows(all),
+        school,
+        appSettings,
+        fileName: `agenda-persuratan-${typeFilter}-${new Date().toISOString().slice(0, 10)}.pdf`,
+        orientation: 'landscape',
+      });
+      onNotify('Agenda PDF berhasil diunduh.');
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengunduh agenda PDF.', 'error');
+    }
   };
 
   const handleDownloadExcel = async () => {
-    const all = await fetchAllFilteredForExport();
-    const meta = getReportMeta();
-    await exportRowsToExcel({
-      sheetName: 'Agenda Persuratan',
-      title: meta.title,
-      periodLabel: meta.periodLabel,
-      schoolName: school.school_name,
-      columns,
-      rows: mapRows(all),
-      fileName: `agenda-persuratan-${typeFilter}-${new Date().toISOString().slice(0, 10)}.xlsx`,
-    });
-    onNotify('Agenda Excel berhasil diekspor.');
+    try {
+      const all = await fetchAllFilteredForExport();
+      const meta = getReportMeta();
+      await exportRowsToExcel({
+        sheetName: 'Agenda Persuratan',
+        title: meta.title,
+        periodLabel: meta.periodLabel,
+        schoolName: school.school_name,
+        columns,
+        rows: mapRows(all),
+        fileName: `agenda-persuratan-${typeFilter}-${new Date().toISOString().slice(0, 10)}.xlsx`,
+      });
+      onNotify('Agenda Excel berhasil diekspor.');
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengekspor agenda Excel.', 'error');
+    }
   };
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));

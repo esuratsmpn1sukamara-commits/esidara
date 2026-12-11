@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import {
   Edit3,
   KeyRound,
@@ -48,9 +48,17 @@ export function UsersRolesView({
   const [resetTarget, setResetTarget] = useState<UserProfile | null>(null);
   const [resetPwd, setResetPwd] = useState('');
 
+  // Delete confirmation modal
+  const [deleteTarget, setDeleteTarget] = useState<UserProfile | null>(null);
+
   // Permission matrix state
   const [selectedRoleId, setSelectedRoleId] = useState<number | null>(null);
+  const selectedRoleIdRef = useRef<number | null>(null);
   const [matrixDraft, setMatrixDraft] = useState<PermissionMatrixEntry[]>([]);
+
+  useEffect(() => {
+    selectedRoleIdRef.current = selectedRoleId;
+  }, [selectedRoleId]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -63,7 +71,8 @@ export function UsersRolesView({
       setRoles(rRes.roles);
       if (rRes.roles.length > 0) {
         const chosen =
-          rRes.roles.find((r) => r.id === selectedRoleId) || rRes.roles[0];
+          rRes.roles.find((r) => r.id === selectedRoleIdRef.current) || rRes.roles[0];
+        selectedRoleIdRef.current = chosen.id;
         setSelectedRoleId(chosen.id);
         setMatrixDraft(chosen.permissions || []);
       }
@@ -72,7 +81,7 @@ export function UsersRolesView({
     } finally {
       setLoading(false);
     }
-  }, [selectedRoleId, onNotify]);
+  }, [onNotify]);
 
   useEffect(() => {
     loadData();
@@ -171,13 +180,18 @@ export function UsersRolesView({
     }
   };
 
-  const handleDeleteUser = async (u: UserProfile) => {
+  const handleConfirmDeleteUser = async () => {
+    if (!deleteTarget) return;
+    setSaving(true);
     try {
-      await apiRequest(`/api/users/${u.id}`, { method: 'DELETE' });
-      onNotify(`Akun ${u.full_name} berhasil dihapus.`);
+      await apiRequest(`/api/users/${deleteTarget.id}`, { method: 'DELETE' });
+      onNotify(`Akun ${deleteTarget.full_name} berhasil dihapus.`);
+      setDeleteTarget(null);
       await loadData();
     } catch (err: unknown) {
       onNotify(err instanceof Error ? err.message : 'Gagal menghapus pengguna.', 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -341,7 +355,7 @@ export function UsersRolesView({
                           {u.is_primary_super_admin === 0 && u.id !== currentUser.id && (
                             <button
                               type="button"
-                              onClick={() => handleDeleteUser(u)}
+                              onClick={() => setDeleteTarget(u)}
                               title="Hapus Pengguna"
                               className="p-1.5 text-slate-500 hover:text-red-600 hover:bg-red-50 rounded-lg cursor-pointer"
                             >
@@ -411,17 +425,25 @@ export function UsersRolesView({
               </thead>
               <tbody className="divide-y divide-[#EEF4FA]">
                 {matrixDraft.map((row) => {
-                  const locked =
+                  const isSuperAdminOnlyMenu = row.menu_key === 'login_slides';
+                  const lockedForSuperAdmin =
                     activeRole?.code === 'super_admin' &&
                     (row.menu_key === 'users' ||
                       row.menu_key === 'dashboard' ||
-                      row.menu_key === 'system_settings');
+                      row.menu_key === 'system_settings' ||
+                      isSuperAdminOnlyMenu);
+                  const lockedForOtherRole =
+                    activeRole?.code !== 'super_admin' && isSuperAdminOnlyMenu;
+                  const locked = lockedForSuperAdmin || lockedForOtherRole;
                   return (
                     <tr key={row.permission_id} className="hover:bg-[#F8FBFF]">
                       <td className="py-3 px-4 font-medium text-[#0F2442]">
                         {row.menu_label}
-                        {locked && (
+                        {lockedForSuperAdmin && (
                           <span className="ml-2 text-[11px] text-slate-400">(Terkunci)</span>
+                        )}
+                        {lockedForOtherRole && (
+                          <span className="ml-2 text-[11px] text-slate-400">(Khusus Super Admin)</span>
                         )}
                       </td>
                       {(
@@ -638,6 +660,35 @@ export function UsersRolesView({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete User Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B2A5B]/45 p-4 no-print">
+          <div className="bg-white rounded-2xl border border-[#DCE8F5] shadow-2xl w-full max-w-md p-6">
+            <h3 className="text-base font-bold text-[#0B2A5B]">Hapus Akun Pengguna?</h3>
+            <p className="text-xs text-slate-600 mt-2 leading-relaxed">
+              Akun <strong>{deleteTarget.full_name}</strong> ({deleteTarget.email}) akan dihapus secara permanen dan tidak lagi dapat mengakses sistem.
+            </p>
+            <div className="flex items-center justify-end gap-2 mt-6">
+              <button
+                type="button"
+                onClick={() => setDeleteTarget(null)}
+                className="px-4 py-2 text-xs font-medium text-slate-600 hover:bg-slate-100 rounded-xl cursor-pointer"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                disabled={saving}
+                onClick={handleConfirmDeleteUser}
+                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 rounded-xl disabled:opacity-60 cursor-pointer"
+              >
+                {saving ? 'Menghapus...' : 'Ya, Hapus Akun'}
+              </button>
+            </div>
           </div>
         </div>
       )}

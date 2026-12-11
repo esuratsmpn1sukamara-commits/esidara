@@ -669,19 +669,24 @@ authAndAdminRouter.put('/roles/:id/permissions', requireAuth, requireSuperAdmin,
           | undefined;
         if (!permRow) continue;
 
+        const isLoginSlides = permRow.menu_key === 'login_slides';
         const forceFull =
           role.code === 'super_admin' &&
-          (permRow.menu_key === 'users' || permRow.menu_key === 'dashboard' || permRow.menu_key === 'system_settings');
+          (permRow.menu_key === 'users' ||
+            permRow.menu_key === 'dashboard' ||
+            permRow.menu_key === 'system_settings' ||
+            isLoginSlides);
+        const forceDisabled = role.code !== 'super_admin' && isLoginSlides;
 
         upsert.run(
           roleId,
           permId,
-          forceFull ? 1 : item.can_view ? 1 : 0,
-          forceFull ? 1 : item.can_create ? 1 : 0,
-          forceFull ? 1 : item.can_edit ? 1 : 0,
-          forceFull ? 1 : item.can_delete ? 1 : 0,
-          forceFull ? 1 : item.can_print ? 1 : 0,
-          forceFull ? 1 : item.can_download ? 1 : 0
+          forceDisabled ? 0 : forceFull ? 1 : item.can_view ? 1 : 0,
+          forceDisabled ? 0 : forceFull ? 1 : item.can_create ? 1 : 0,
+          forceDisabled ? 0 : forceFull ? 1 : item.can_edit ? 1 : 0,
+          forceDisabled ? 0 : forceFull ? 1 : item.can_delete ? 1 : 0,
+          forceDisabled ? 0 : forceFull ? 1 : item.can_print ? 1 : 0,
+          forceDisabled ? 0 : forceFull ? 1 : item.can_download ? 1 : 0
         );
       }
     });
@@ -1247,6 +1252,14 @@ authAndAdminRouter.put(
 
       if (!name) {
         res.status(400).json({ error: 'Nama kategori wajib diisi.' });
+        return;
+      }
+
+      const dupName = db
+        .prepare(`SELECT 1 FROM letter_categories WHERE lower(name) = lower(?) AND id != ?`)
+        .get(name, id);
+      if (dupName) {
+        res.status(409).json({ error: 'Kategori dengan nama tersebut sudah ada.' });
         return;
       }
 

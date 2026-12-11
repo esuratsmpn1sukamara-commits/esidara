@@ -20,6 +20,11 @@ async function startServer() {
   app.use('/api', authAndAdminRouter);
   app.use('/api', correspondenceRouter);
 
+  // Return JSON 404 for unmatched API endpoints instead of SPA HTML fallback
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'Endpoint API tidak ditemukan.' });
+  });
+
   // Express error handler for multer / JSON parse errors
   app.use(
     (err: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {

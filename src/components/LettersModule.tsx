@@ -317,13 +317,26 @@ export function LettersModule({
   };
 
   const handleDownloadSinglePdf = async (item: LetterItem) => {
-    await downloadSingleLetterPdf({
-      title: isIncoming ? 'Kartu Kendali Surat Masuk' : 'Kartu Kendali Surat Keluar',
-      fields: buildLetterDetailFields(item),
-      school,
-      appSettings,
-      fileName: `${isIncoming ? 'surat-masuk' : 'surat-keluar'}-${item.agenda_number.replace(/[^a-zA-Z0-9-_]/g, '_')}.pdf`,
-    });
+    try {
+      await downloadSingleLetterPdf({
+        title: isIncoming ? 'Kartu Kendali Surat Masuk' : 'Kartu Kendali Surat Keluar',
+        fields: buildLetterDetailFields(item),
+        school,
+        appSettings,
+        fileName: `${isIncoming ? 'surat-masuk' : 'surat-keluar'}-${item.agenda_number.replace(/[^a-zA-Z0-9-_]/g, '_')}.pdf`,
+      });
+      onNotify('Kartu kendali PDF berhasil diunduh.');
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengunduh PDF surat.', 'error');
+    }
+  };
+
+  const handleDownloadAttachment = async (item: LetterItem) => {
+    try {
+      await triggerDocumentDownload(mode, item.id, item.file_name);
+    } catch (err: unknown) {
+      onNotify(err instanceof Error ? err.message : 'Gagal mengunduh file lampiran.', 'error');
+    }
   };
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
@@ -548,7 +561,7 @@ export function LettersModule({
                             {permissions.download && (
                               <button
                                 type="button"
-                                onClick={() => triggerDocumentDownload(mode, item.id, item.file_name)}
+                                onClick={() => handleDownloadAttachment(item)}
                                 title="Unduh file asli"
                                 className="p-1 text-slate-500 hover:text-[#0B3B8C] cursor-pointer"
                               >
@@ -690,7 +703,7 @@ export function LettersModule({
                     required
                     value={letterNumber}
                     onChange={(e) => setLetterNumber(e.target.value)}
-                    placeholder={isIncoming ? '421.3/125/DISDIK/2026' : '421.3/001/SMPN1-SKM/XII/2026'}
+                    placeholder={isIncoming ? '005/125/DISDIK/2026' : '001/SMPN1-SKM/XII/2026'}
                     className="w-full px-3 py-2 text-xs font-mono-num border border-[#D4E3F3] rounded-xl bg-[#FAFCFF] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#0284C7]/25"
                   />
                 </div>
@@ -1023,7 +1036,7 @@ export function LettersModule({
                 {detailItem.file_name && permissions.download && (
                   <button
                     type="button"
-                    onClick={() => triggerDocumentDownload(mode, detailItem.id, detailItem.file_name)}
+                    onClick={() => handleDownloadAttachment(detailItem)}
                     className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-[#0B3B8C] bg-white border border-[#D4E3F3] hover:bg-[#EFF6FF] rounded-xl cursor-pointer"
                   >
                     <Download className="w-3.5 h-3.5" />
