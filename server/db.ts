@@ -1,24 +1,47 @@
-import Database from 'better-sqlite3';
+import type DatabaseType from 'better-sqlite3';
 import fs from 'fs';
+import { createRequire } from 'module';
 import path from 'path';
 import type { MenuKey, RoleCode } from '../src/types/esidara.ts';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = process.env.VERCEL
+  ? path.join('/tmp', 'esidara-data')
+  : path.resolve(process.cwd(), 'data');
 export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 export const DOCS_UPLOAD_DIR = path.join(UPLOADS_DIR, 'documents');
 export const LOGOS_UPLOAD_DIR = path.join(UPLOADS_DIR, 'logos');
 export const SLIDES_UPLOAD_DIR = path.join(UPLOADS_DIR, 'slides');
 export const DB_PATH = path.join(DATA_DIR, 'esidara.db');
 
-for (const dir of [DATA_DIR, UPLOADS_DIR, DOCS_UPLOAD_DIR, LOGOS_UPLOAD_DIR, SLIDES_UPLOAD_DIR]) {
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
+let _dbInstance: DatabaseType.Database | null = null;
+
+function ensureLocalDirs(): void {
+  for (const dir of [DATA_DIR, UPLOADS_DIR, DOCS_UPLOAD_DIR, LOGOS_UPLOAD_DIR, SLIDES_UPLOAD_DIR]) {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
   }
 }
 
-export const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+function getDbInstance(): DatabaseType.Database {
+  if (!_dbInstance) {
+    ensureLocalDirs();
+    const require = createRequire(import.meta.url);
+    const Database = require('better-sqlite3') as typeof DatabaseType;
+    _dbInstance = new Database(DB_PATH);
+    _dbInstance.pragma('journal_mode = WAL');
+    _dbInstance.pragma('foreign_keys = ON');
+  }
+  return _dbInstance;
+}
+
+export const db: DatabaseType.Database = new Proxy({} as DatabaseType.Database, {
+  get(_target, prop) {
+    const instance = getDbInstance();
+    const value = Reflect.get(instance, prop, instance);
+    return typeof value === 'function' ? value.bind(instance) : value;
+  },
+});
 
 const DEFAULT_MENUS: Array<{ key: MenuKey; label: string; order: number }> = [
   { key: 'dashboard', label: 'Dashboard', order: 1 },

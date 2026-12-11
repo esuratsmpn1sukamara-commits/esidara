@@ -5,8 +5,20 @@ import type { MenuKey, PermissionAction, RoleCode, UserProfile } from '../src/ty
 
 export { getRolePermissionMap, getUserProfileById };
 
-// Ephemeral fallback secret kept strictly in server memory when SESSION_SECRET env var is unset
-const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+// Server-side session signing key: uses SESSION_SECRET if configured, or derives a consistent
+// domain-separated key from SUPABASE_SERVICE_ROLE_KEY (so stateless Vercel deployments work
+// without requiring an extra SESSION_SECRET env var), falling back to ephemeral memory locally.
+function resolveSessionSecret(): string {
+  const explicit = process.env.SESSION_SECRET?.trim();
+  if (explicit) return explicit;
+  const sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim().replace(/^["']+|["']+$/g, '');
+  if (sbKey) {
+    return crypto.createHmac('sha256', 'esidara-session-signing-key-v1').update(sbKey).digest('hex');
+  }
+  return crypto.randomBytes(32).toString('hex');
+}
+
+const SESSION_SECRET = resolveSessionSecret();
 const TOKEN_TTL_SECONDS = 60 * 60 * 12; // 12 hours
 
 export function hashPassword(password: string): string {
