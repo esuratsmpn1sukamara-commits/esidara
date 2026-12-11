@@ -1,7 +1,9 @@
 import crypto from 'crypto';
 import type { Request, Response, NextFunction } from 'express';
-import { db } from './db.ts';
+import { getRolePermissionMap, getUserProfileById, insertActivityLog } from './store.ts';
 import type { MenuKey, PermissionAction, RoleCode, UserProfile } from '../src/types/esidara.ts';
+
+export { getRolePermissionMap, getUserProfileById };
 
 // Ephemeral fallback secret kept strictly in server memory when SESSION_SECRET env var is unset
 const SESSION_SECRET = process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
@@ -71,65 +73,6 @@ export function verifySessionToken(token: string): TokenPayload | null {
   }
 }
 
-export function getUserProfileById(id: number): UserProfile | null {
-  const row = db
-    .prepare(`
-      SELECT
-        p.id, p.email, p.full_name, p.nip, p.position, p.phone,
-        p.role_id, r.code AS role_code, r.name AS role_name,
-        p.is_active, p.is_primary_super_admin, p.last_login_at,
-        p.created_at, p.updated_at
-      FROM profiles p
-      INNER JOIN roles r ON r.id = p.role_id
-      WHERE p.id = ?
-    `)
-    .get(id) as UserProfile | undefined;
-  return row ?? null;
-}
-
-export function getRolePermissionMap(roleId: number) {
-  const rows = db
-    .prepare(`
-      SELECT
-        perm.menu_key,
-        rp.can_view, rp.can_create, rp.can_edit,
-        rp.can_delete, rp.can_print, rp.can_download
-      FROM permissions perm
-      LEFT JOIN role_permissions rp
-        ON rp.permission_id = perm.id AND rp.role_id = ?
-      ORDER BY perm.sort_order ASC
-    `)
-    .all(roleId) as Array<{
-      menu_key: MenuKey;
-      can_view: number | null;
-      can_create: number | null;
-      can_edit: number | null;
-      can_delete: number | null;
-      can_print: number | null;
-      can_download: number | null;
-    }>;
-
-  const map: Record<
-    string,
-    { view: boolean; create: boolean; edit: boolean; delete: boolean; print: boolean; download: boolean }
-  > = {};
-
-  for (const row of rows) {
-    map[row.menu_key] = {
-      view: Boolean(row.can_view),
-      create: Boolean(row.can_create),
-      edit: Boolean(row.can_edit),
-      delete: Boolean(row.can_delete),
-      print: Boolean(row.can_print),
-      download: Boolean(row.can_download),
-    };
-  }
-  return map as Record<
-    MenuKey,
-    { view: boolean; create: boolean; edit: boolean; delete: boolean; print: boolean; download: boolean }
-  >;
-}
-
 export interface AuthedRequest extends Request {
   user?: UserProfile;
   permissions?: Record<
@@ -147,29 +90,34 @@ export function extractBearerToken(req: Request): string | null {
   return null;
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const token = extractBearerToken(req);
-  if (!token) {
-    res.status(401).json({ error: 'Sesi tidak ditemukan. Silakan masuk kembali.' });
-    return;
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const token = extractBearerToken(req);
+    if (!token) {
+      res.status(401).json({ error: 'Sesi tidak ditemukan. Silakan masuk kembali.' });
+      return;
+    }
+    const payload = verifySessionToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Sesi telah berakhir atau tidak valid. Silakan masuk kembali.' });
+      return;
+    }
+    const profile = await getUserProfileById(payload.sub);
+    if (!profile) {
+      res.status(401).json({ error: 'Akun pengguna tidak ditemukan.' });
+      return;
+    }
+    if (!profile.is_active) {
+      res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan oleh administrator.' });
+      return;
+    }
+    req.user = profile;
+    req.permissions = await getRolePermissionMap(profile.role_id);
+    next();
+  } catch (err) {
+    console.error('Auth middleware error:', err);
+    res.status(500).json({ error: 'Gagal memverifikasi sesi pengguna.' });
   }
-  const payload = verifySessionToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Sesi telah berakhir atau tidak valid. Silakan masuk kembali.' });
-    return;
-  }
-  const profile = getUserProfileById(payload.sub);
-  if (!profile) {
-    res.status(401).json({ error: 'Akun pengguna tidak ditemukan.' });
-    return;
-  }
-  if (!profile.is_active) {
-    res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan oleh administrator.' });
-    return;
-  }
-  req.user = profile;
-  req.permissions = getRolePermissionMap(profile.role_id);
-  next();
 }
 
 export function requirePermission(menuKey: MenuKey, action: PermissionAction) {
@@ -214,25 +162,20 @@ export function logActivity(
   description: string,
   entityId?: string | number | null
 ): void {
-  try {
-    const ip =
-      (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-      req.socket.remoteAddress ||
-      '';
-    db.prepare(`
-      INSERT INTO activity_logs (user_id, user_name, user_role, action, module, entity_id, description, ip_address)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      user.id ?? null,
-      user.full_name,
-      user.role_name,
-      action,
-      module,
-      entityId !== undefined && entityId !== null ? String(entityId) : null,
-      description,
-      ip
-    );
-  } catch (err) {
+  const ip =
+    (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
+    req.socket.remoteAddress ||
+    '';
+  void insertActivityLog({
+    user_id: user.id ?? null,
+    user_name: user.full_name,
+    user_role: user.role_name,
+    action,
+    module,
+    entity_id: entityId !== undefined && entityId !== null ? String(entityId) : null,
+    description,
+    ip_address: ip,
+  }).catch((err) => {
     console.error('Gagal mencatat riwayat aktivitas:', err);
-  }
+  });
 }

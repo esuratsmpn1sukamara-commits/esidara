@@ -3,12 +3,14 @@ import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { initDatabase } from './server/db.ts';
+import { initSupabaseConnection } from './server/supabase.ts';
 import { authAndAdminRouter } from './server/routes/authAndAdmin.ts';
 import { correspondenceRouter } from './server/routes/correspondence.ts';
 
 initDatabase();
 
 async function startServer() {
+  await initSupabaseConnection();
   const app = express();
   const PORT = 3000;
 

@@ -1,9 +1,7 @@
 import crypto from 'crypto';
-import fs from 'fs';
 import path from 'path';
 import express from 'express';
 import multer from 'multer';
-import { db, LOGOS_UPLOAD_DIR, SLIDES_UPLOAD_DIR } from '../db.ts';
 import {
   getRolePermissionMap,
   getUserProfileById,
@@ -16,7 +14,45 @@ import {
   verifyPassword,
   type AuthedRequest,
 } from '../auth.ts';
-import type { AppSettings, LoginSlide, RoleCode, SchoolSettings, UserProfile } from '../../src/types/esidara.ts';
+import {
+  createCategory,
+  createLoginSlide,
+  createPrimarySuperAdmin,
+  createUser,
+  deleteCategory,
+  deleteLoginSlide,
+  deleteUser,
+  exportBackupSnapshot,
+  getAppSettings,
+  getCategoryById,
+  getLoginSlideById,
+  getPasswordHashById,
+  getRoleByCode,
+  getRoleById,
+  getSchoolSettings,
+  getUserAccountByEmail,
+  hasPrimarySuperAdmin,
+  isCategoryNameTaken,
+  isEmailTaken,
+  listActivityLogs,
+  listCategories,
+  listLoginSlides,
+  listRolesWithPermissions,
+  listUsers,
+  reorderLoginSlides,
+  restoreBackupSnapshot,
+  touchLastLogin,
+  updateAppSettings,
+  updateCategory,
+  updateLoginSlide,
+  updateOwnProfile,
+  updatePasswordHash,
+  updateRolePermissions,
+  updateSchoolSettings,
+  updateUser,
+} from '../store.ts';
+import { deleteBinaryFile, readBinaryFile, saveBinaryFile } from '../supabase.ts';
+import type { AppSettings, UserProfile } from '../../src/types/esidara.ts';
 
 export const authAndAdminRouter = express.Router();
 
@@ -28,6 +64,19 @@ const ALLOWED_LOGO_MIMES = new Set([
 ]);
 
 const ALLOWED_SLIDE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+
+const EXT_CONTENT_TYPE: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+};
+
+function guessImageContentType(filename: string, fallback?: string): string {
+  const ext = path.extname(filename).toLowerCase();
+  return EXT_CONTENT_TYPE[ext] || fallback || 'application/octet-stream';
+}
 
 const slideUpload = multer({
   storage: multer.memoryStorage(),
@@ -41,19 +90,6 @@ const slideUpload = multer({
   },
 });
 
-function safeUnlinkSlide(filePath: string | null | undefined) {
-  if (!filePath) return;
-  const safeName = path.basename(filePath);
-  const resolved = path.resolve(SLIDES_UPLOAD_DIR, safeName);
-  if (resolved.startsWith(SLIDES_UPLOAD_DIR + path.sep) && fs.existsSync(resolved)) {
-    try {
-      fs.unlinkSync(resolved);
-    } catch {
-      // ignore unlink error
-    }
-  }
-}
-
 const logoUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 5 * 1024 * 1024 },
@@ -66,53 +102,59 @@ const logoUpload = multer({
   },
 });
 
-function hasPrimarySuperAdmin(): boolean {
-  const row = db
-    .prepare(`SELECT COUNT(*) AS cnt FROM profiles WHERE is_primary_super_admin = 1`)
-    .get() as { cnt: number };
-  return row.cnt > 0;
-}
-
 function getEnvAdminOverride(): { email: string; password: string } | null {
   const password = process.env.ADMIN_INITIAL_PASSWORD?.trim();
-  if (!password) return null;
-  const email = (process.env.ADMIN_INITIAL_EMAIL?.trim() || 'superadmin@smpn1sukamara.sch.id').toLowerCase();
+  if (!password || password.length < 8 || password.startsWith('MY_') || password.includes('PLACEHOLDER')) {
+    return null;
+  }
+  const rawEmail = process.env.ADMIN_INITIAL_EMAIL?.trim() || '';
+  const email = (
+    rawEmail && !rawEmail.startsWith('MY_') ? rawEmail : 'superadmin@smpn1sukamara.sch.id'
+  ).toLowerCase();
   return { email, password };
 }
 
-function ensureEnvSuperAdminProfile(email: string, password: string): UserProfile {
-  const existing = db
-    .prepare(`SELECT id FROM profiles WHERE lower(email) = ?`)
-    .get(email.toLowerCase()) as { id: number } | undefined;
-
+async function ensureEnvSuperAdminProfile(email: string, password: string): Promise<UserProfile> {
+  const existing = await getUserAccountByEmail(email);
   if (existing) {
-    return getUserProfileById(existing.id)!;
+    return (await getUserProfileById(existing.id))!;
   }
 
-  const superRole = db.prepare(`SELECT id FROM roles WHERE code = 'super_admin'`).get() as { id: number };
-  const result = db
-    .prepare(`
-      INSERT INTO profiles (
-        email, full_name, nip, position, phone, password_hash, role_id, is_active, is_primary_super_admin
-      ) VALUES (?, ?, '', 'Super Administrator', '', ?, ?, 1, 1)
-    `)
-    .run(email.toLowerCase(), 'Super Admin Utama', hashPassword(password), superRole.id);
+  const superRole = await getRoleByCode('super_admin');
+  if (!superRole) {
+    throw new Error('Role super_admin tidak ditemukan pada database.');
+  }
 
-  return getUserProfileById(Number(result.lastInsertRowid))!;
+  const createdId = await createPrimarySuperAdmin({
+    email: email.toLowerCase(),
+    full_name: 'Super Admin Utama',
+    nip: '',
+    position: 'Super Administrator',
+    password_hash: hashPassword(password),
+    role_id: superRole.id,
+    touchLogin: false,
+  });
+
+  return (await getUserProfileById(createdId))!;
 }
 
 // Public bootstrap info for Login screen, favicon, and initial claim check
-authAndAdminRouter.get('/public/bootstrap', (_req, res) => {
+authAndAdminRouter.get('/public/bootstrap', async (_req, res) => {
   try {
-    const appSettings = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
-    const school = db
-      .prepare(`SELECT school_name, npsn, regency, province FROM school_settings WHERE id = 1`)
-      .get() as Partial<SchoolSettings>;
-    const loginSlides = db
-      .prepare(`SELECT * FROM login_slides WHERE is_active = 1 ORDER BY sort_order ASC, id ASC`)
-      .all() as LoginSlide[];
+    const [appSettings, fullSchool, loginSlides, hasAdmin] = await Promise.all([
+      getAppSettings(),
+      getSchoolSettings(),
+      listLoginSlides(true),
+      hasPrimarySuperAdmin(),
+    ]);
+    const school = {
+      school_name: fullSchool.school_name,
+      npsn: fullSchool.npsn,
+      regency: fullSchool.regency,
+      province: fullSchool.province,
+    };
     const envOverride = getEnvAdminOverride();
-    const needsInitialSetup = !hasPrimarySuperAdmin() && !envOverride;
+    const needsInitialSetup = !hasAdmin;
 
     res.json({
       needsInitialSetup,
@@ -123,46 +165,74 @@ authAndAdminRouter.get('/public/bootstrap', (_req, res) => {
     });
   } catch (err) {
     console.error('Bootstrap error:', err);
-    res.status(500).json({ error: 'Gagal memuat konfigurasi awal aplikasi.' });
+    const raw = err instanceof Error ? err.message : '';
+    let message = 'Gagal memuat konfigurasi awal aplikasi.';
+    if (/could not find the table|does not exist|schema cache|relation/i.test(raw)) {
+      message =
+        'Tabel database Supabase belum dibuat. Jalankan skrip supabase/schema.sql di Supabase SQL Editor terlebih dahulu.';
+    } else if (/invalid api key|jwt|unauthorized|apikey|forbidden|permission denied/i.test(raw)) {
+      message =
+        'Kunci API Supabase (SUPABASE_SERVICE_ROLE_KEY) tidak valid atau belum memiliki akses penuh. Pastikan menggunakan Secret key (sb_secret_...) atau service_role key.';
+    } else if (/cannot coerce|0 rows|multiple \(or no\) rows|pgrst116/i.test(raw)) {
+      message =
+        'Data awal (school_settings / app_settings) belum terisi di Supabase. Jalankan ulang skrip supabase/schema.sql di Supabase SQL Editor.';
+    } else if (/fetch failed|enotfound|econnrefused|network|timeout/i.test(raw)) {
+      message = 'Gagal menjangkau server Supabase. Periksa kembali nilai SUPABASE_URL di Secrets.';
+    }
+    res.status(500).json({ error: message });
   }
 });
 
-// Serve uploaded logos safely with strict path confinement
-authAndAdminRouter.get('/public/logos/:filename', (req, res) => {
-  const safeName = path.basename(req.params.filename || '');
-  if (!safeName || safeName !== req.params.filename) {
-    res.status(400).json({ error: 'Nama file logo tidak valid.' });
-    return;
+// Serve uploaded logos safely (Supabase Storage or path-confined local disk)
+authAndAdminRouter.get('/public/logos/:filename', async (req, res) => {
+  try {
+    const safeName = path.basename(req.params.filename || '');
+    if (!safeName || safeName !== req.params.filename) {
+      res.status(400).json({ error: 'Nama file logo tidak valid.' });
+      return;
+    }
+    const file = await readBinaryFile('logos', safeName);
+    if (!file) {
+      res.status(404).json({ error: 'Logo tidak ditemukan.' });
+      return;
+    }
+    res.setHeader('Content-Type', guessImageContentType(safeName, file.contentType));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(file.buffer);
+  } catch (err) {
+    console.error('Serve logo error:', err);
+    res.status(500).json({ error: 'Gagal memuat logo.' });
   }
-  const resolved = path.resolve(LOGOS_UPLOAD_DIR, safeName);
-  if (!resolved.startsWith(LOGOS_UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) {
-    res.status(404).json({ error: 'Logo tidak ditemukan.' });
-    return;
-  }
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.sendFile(resolved);
 });
 
-// Serve uploaded login slide photos safely with strict path confinement
-authAndAdminRouter.get('/public/slides/:filename', (req, res) => {
-  const safeName = path.basename(req.params.filename || '');
-  if (!safeName || safeName !== req.params.filename) {
-    res.status(400).json({ error: 'Nama file foto slide tidak valid.' });
-    return;
+// Serve uploaded login slide photos safely (Supabase Storage or path-confined local disk)
+authAndAdminRouter.get('/public/slides/:filename', async (req, res) => {
+  try {
+    const safeName = path.basename(req.params.filename || '');
+    if (!safeName || safeName !== req.params.filename) {
+      res.status(400).json({ error: 'Nama file foto slide tidak valid.' });
+      return;
+    }
+    const file = await readBinaryFile('slides', safeName);
+    if (!file) {
+      res.status(404).json({ error: 'Foto slide tidak ditemukan.' });
+      return;
+    }
+    res.setHeader('Content-Type', guessImageContentType(safeName, file.contentType));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.send(file.buffer);
+  } catch (err) {
+    console.error('Serve slide error:', err);
+    res.status(500).json({ error: 'Gagal memuat foto slide.' });
   }
-  const resolved = path.resolve(SLIDES_UPLOAD_DIR, safeName);
-  if (!resolved.startsWith(SLIDES_UPLOAD_DIR + path.sep) || !fs.existsSync(resolved)) {
-    res.status(404).json({ error: 'Foto slide tidak ditemukan.' });
-    return;
-  }
-  res.setHeader('Cache-Control', 'public, max-age=3600');
-  res.sendFile(resolved);
 });
 
 // First-run atomic Super Admin claim (locks once claimed or env override is configured)
-authAndAdminRouter.post('/auth/setup-admin', (req, res) => {
+authAndAdminRouter.post('/auth/setup-admin', async (req, res) => {
   try {
-    if (getEnvAdminOverride() || hasPrimarySuperAdmin()) {
+    if (await hasPrimarySuperAdmin()) {
       res.status(409).json({
         error: 'Akun Super Admin Utama sudah aktif. Silakan masuk melalui halaman login.',
       });
@@ -187,25 +257,24 @@ authAndAdminRouter.post('/auth/setup-admin', (req, res) => {
       return;
     }
 
-    const superRole = db.prepare(`SELECT id FROM roles WHERE code = 'super_admin'`).get() as { id: number };
-    const passwordHash = hashPassword(password);
+    const superRole = await getRoleByCode('super_admin');
+    if (!superRole) {
+      res.status(500).json({ error: 'Tabel role belum terinisialisasi pada database.' });
+      return;
+    }
 
-    const createdId = db.transaction(() => {
-      if (hasPrimarySuperAdmin()) {
-        throw new Error('ALREADY_CLAIMED');
-      }
-      const resInsert = db
-        .prepare(`
-          INSERT INTO profiles (
-            email, full_name, nip, position, phone, password_hash, role_id, is_active, is_primary_super_admin, last_login_at
-          ) VALUES (?, ?, ?, 'Super Administrator Utama', '', ?, ?, 1, 1, datetime('now'))
-        `)
-        .run(email, fullName, nip, passwordHash, superRole.id);
-      return Number(resInsert.lastInsertRowid);
-    })();
+    const createdId = await createPrimarySuperAdmin({
+      email,
+      full_name: fullName,
+      nip,
+      position: 'Super Administrator Utama',
+      password_hash: hashPassword(password),
+      role_id: superRole.id,
+      touchLogin: true,
+    });
 
-    const user = getUserProfileById(createdId)!;
-    const permissions = getRolePermissionMap(user.role_id);
+    const user = (await getUserProfileById(createdId))!;
+    const permissions = await getRolePermissionMap(user.role_id);
     const token = signSessionToken(user);
 
     logActivity(
@@ -229,7 +298,7 @@ authAndAdminRouter.post('/auth/setup-admin', (req, res) => {
 });
 
 // Login
-authAndAdminRouter.post('/auth/login', (req, res) => {
+authAndAdminRouter.post('/auth/login', async (req, res) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const password = String(req.body?.password || '');
@@ -244,10 +313,10 @@ authAndAdminRouter.post('/auth/login', (req, res) => {
       const a = Buffer.from(password, 'utf8');
       const b = Buffer.from(envOverride.password, 'utf8');
       if (a.length === b.length && crypto.timingSafeEqual(a, b)) {
-        const user = ensureEnvSuperAdminProfile(envOverride.email, envOverride.password);
-        db.prepare(`UPDATE profiles SET last_login_at = datetime('now') WHERE id = ?`).run(user.id);
-        const refreshed = getUserProfileById(user.id)!;
-        const permissions = getRolePermissionMap(refreshed.role_id);
+        const user = await ensureEnvSuperAdminProfile(envOverride.email, envOverride.password);
+        await touchLastLogin(user.id);
+        const refreshed = (await getUserProfileById(user.id))!;
+        const permissions = await getRolePermissionMap(refreshed.role_id);
         const token = signSessionToken(refreshed);
         logActivity(req, refreshed, 'LOGIN', 'auth', `Masuk ke sistem E-SIDARA (${refreshed.email}).`, refreshed.id);
         res.json({ token, user: refreshed, permissions });
@@ -255,9 +324,7 @@ authAndAdminRouter.post('/auth/login', (req, res) => {
       }
     }
 
-    const account = db
-      .prepare(`SELECT id, password_hash, is_active FROM profiles WHERE lower(email) = ?`)
-      .get(email) as { id: number; password_hash: string; is_active: number } | undefined;
+    const account = await getUserAccountByEmail(email);
 
     if (!account || !verifyPassword(password, account.password_hash)) {
       res.status(401).json({ error: 'Email atau password tidak sesuai.' });
@@ -269,9 +336,9 @@ authAndAdminRouter.post('/auth/login', (req, res) => {
       return;
     }
 
-    db.prepare(`UPDATE profiles SET last_login_at = datetime('now') WHERE id = ?`).run(account.id);
-    const user = getUserProfileById(account.id)!;
-    const permissions = getRolePermissionMap(user.role_id);
+    await touchLastLogin(account.id);
+    const user = (await getUserProfileById(account.id))!;
+    const permissions = await getRolePermissionMap(user.role_id);
     const token = signSessionToken(user);
 
     logActivity(req, user, 'LOGIN', 'auth', `Masuk ke sistem E-SIDARA (${user.email}).`, user.id);
@@ -294,7 +361,7 @@ authAndAdminRouter.post('/auth/logout', requireAuth, (req: AuthedRequest, res) =
 });
 
 // Own profile & password change
-authAndAdminRouter.put('/profile', requireAuth, (req: AuthedRequest, res) => {
+authAndAdminRouter.put('/profile', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const fullName = String(req.body?.full_name || '').trim();
     const nip = String(req.body?.nip || '').trim();
@@ -306,13 +373,12 @@ authAndAdminRouter.put('/profile', requireAuth, (req: AuthedRequest, res) => {
       return;
     }
 
-    db.prepare(`
-      UPDATE profiles
-      SET full_name = ?, nip = ?, position = ?, phone = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(fullName, nip, position, phone, req.user!.id);
-
-    const updated = getUserProfileById(req.user!.id)!;
+    const updated = await updateOwnProfile(req.user!.id, {
+      full_name: fullName,
+      nip,
+      position,
+      phone,
+    });
     logActivity(req, updated, 'UPDATE_PROFILE', 'system_settings', 'Memperbarui profil akun pribadi.', updated.id);
     res.json({ user: updated });
   } catch (err) {
@@ -321,7 +387,7 @@ authAndAdminRouter.put('/profile', requireAuth, (req: AuthedRequest, res) => {
   }
 });
 
-authAndAdminRouter.put('/profile/password', requireAuth, (req: AuthedRequest, res) => {
+authAndAdminRouter.put('/profile/password', requireAuth, async (req: AuthedRequest, res) => {
   try {
     const currentPassword = String(req.body?.current_password || '');
     const newPassword = String(req.body?.new_password || '');
@@ -331,19 +397,13 @@ authAndAdminRouter.put('/profile/password', requireAuth, (req: AuthedRequest, re
       return;
     }
 
-    const row = db
-      .prepare(`SELECT password_hash FROM profiles WHERE id = ?`)
-      .get(req.user!.id) as { password_hash: string };
-
-    if (!verifyPassword(currentPassword, row.password_hash)) {
+    const storedHash = await getPasswordHashById(req.user!.id);
+    if (!storedHash || !verifyPassword(currentPassword, storedHash)) {
       res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
       return;
     }
 
-    db.prepare(`
-      UPDATE profiles SET password_hash = ?, updated_at = datetime('now') WHERE id = ?
-    `).run(hashPassword(newPassword), req.user!.id);
-
+    await updatePasswordHash(req.user!.id, hashPassword(newPassword));
     logActivity(req, req.user!, 'CHANGE_PASSWORD', 'system_settings', 'Mengganti password akun pribadi.', req.user!.id);
     res.json({ ok: true, message: 'Password berhasil diperbarui.' });
   } catch (err) {
@@ -353,20 +413,9 @@ authAndAdminRouter.put('/profile/password', requireAuth, (req: AuthedRequest, re
 });
 
 // ======================== USER MANAGEMENT ========================
-authAndAdminRouter.get('/users', requireAuth, requirePermission('users', 'view'), (_req, res) => {
+authAndAdminRouter.get('/users', requireAuth, requirePermission('users', 'view'), async (_req, res) => {
   try {
-    const users = db
-      .prepare(`
-        SELECT
-          p.id, p.email, p.full_name, p.nip, p.position, p.phone,
-          p.role_id, r.code AS role_code, r.name AS role_name,
-          p.is_active, p.is_primary_super_admin, p.last_login_at,
-          p.created_at, p.updated_at
-        FROM profiles p
-        INNER JOIN roles r ON r.id = p.role_id
-        ORDER BY p.is_primary_super_admin DESC, p.created_at ASC
-      `)
-      .all();
+    const users = await listUsers();
     res.json({ users });
   } catch (err) {
     console.error('List users error:', err);
@@ -374,7 +423,7 @@ authAndAdminRouter.get('/users', requireAuth, requirePermission('users', 'view')
   }
 });
 
-authAndAdminRouter.post('/users', requireAuth, requirePermission('users', 'create'), (req: AuthedRequest, res) => {
+authAndAdminRouter.post('/users', requireAuth, requirePermission('users', 'create'), async (req: AuthedRequest, res) => {
   try {
     const email = String(req.body?.email || '').trim().toLowerCase();
     const fullName = String(req.body?.full_name || '').trim();
@@ -398,28 +447,28 @@ authAndAdminRouter.post('/users', requireAuth, requirePermission('users', 'creat
       return;
     }
 
-    const role = db.prepare(`SELECT id, code FROM roles WHERE id = ?`).get(roleId) as
-      | { id: number; code: RoleCode }
-      | undefined;
+    const role = await getRoleById(roleId);
     if (!role) {
       res.status(400).json({ error: 'Role pengguna tidak valid.' });
       return;
     }
 
-    const exists = db.prepare(`SELECT 1 FROM profiles WHERE lower(email) = ?`).get(email);
-    if (exists) {
+    if (await isEmailTaken(email)) {
       res.status(409).json({ error: 'Email sudah terdaftar pada akun lain.' });
       return;
     }
 
-    const result = db
-      .prepare(`
-        INSERT INTO profiles (email, full_name, nip, position, phone, password_hash, role_id, is_active, is_primary_super_admin)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-      `)
-      .run(email, fullName, nip, position, phone, hashPassword(password), role.id, isActive);
+    const created = await createUser({
+      email,
+      full_name: fullName,
+      nip,
+      position,
+      phone,
+      password_hash: hashPassword(password),
+      role_id: role.id,
+      is_active: isActive,
+    });
 
-    const created = getUserProfileById(Number(result.lastInsertRowid))!;
     logActivity(
       req,
       req.user!,
@@ -435,10 +484,10 @@ authAndAdminRouter.post('/users', requireAuth, requirePermission('users', 'creat
   }
 });
 
-authAndAdminRouter.put('/users/:id', requireAuth, requirePermission('users', 'edit'), (req: AuthedRequest, res) => {
+authAndAdminRouter.put('/users/:id', requireAuth, requirePermission('users', 'edit'), async (req: AuthedRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const target = getUserProfileById(id);
+    const target = await getUserProfileById(id);
     if (!target) {
       res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
       return;
@@ -457,9 +506,7 @@ authAndAdminRouter.put('/users/:id', requireAuth, requirePermission('users', 'ed
       return;
     }
 
-    const role = db.prepare(`SELECT id, code FROM roles WHERE id = ?`).get(roleId) as
-      | { id: number; code: RoleCode }
-      | undefined;
+    const role = await getRoleById(roleId);
     if (!role) {
       res.status(400).json({ error: 'Role tidak valid.' });
       return;
@@ -477,21 +524,21 @@ authAndAdminRouter.put('/users/:id', requireAuth, requirePermission('users', 'ed
       }
     }
 
-    const dup = db
-      .prepare(`SELECT 1 FROM profiles WHERE lower(email) = ? AND id != ?`)
-      .get(email, id);
-    if (dup) {
+    if (await isEmailTaken(email, id)) {
       res.status(409).json({ error: 'Email sudah digunakan oleh akun lain.' });
       return;
     }
 
-    db.prepare(`
-      UPDATE profiles
-      SET email = ?, full_name = ?, nip = ?, position = ?, phone = ?, role_id = ?, is_active = ?, updated_at = datetime('now')
-      WHERE id = ?
-    `).run(email, fullName, nip, position, phone, role.id, isActive, id);
+    const updated = await updateUser(id, {
+      email,
+      full_name: fullName,
+      nip,
+      position,
+      phone,
+      role_id: role.id,
+      is_active: isActive,
+    });
 
-    const updated = getUserProfileById(id)!;
     logActivity(
       req,
       req.user!,
@@ -511,10 +558,10 @@ authAndAdminRouter.post(
   '/users/:id/reset-password',
   requireAuth,
   requirePermission('users', 'edit'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
       const id = Number(req.params.id);
-      const target = getUserProfileById(id);
+      const target = await getUserProfileById(id);
       if (!target) {
         res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
         return;
@@ -530,10 +577,7 @@ authAndAdminRouter.post(
         return;
       }
 
-      db.prepare(`UPDATE profiles SET password_hash = ?, updated_at = datetime('now') WHERE id = ?`).run(
-        hashPassword(newPassword),
-        id
-      );
+      await updatePasswordHash(id, hashPassword(newPassword));
 
       logActivity(
         req,
@@ -551,10 +595,10 @@ authAndAdminRouter.post(
   }
 );
 
-authAndAdminRouter.delete('/users/:id', requireAuth, requirePermission('users', 'delete'), (req: AuthedRequest, res) => {
+authAndAdminRouter.delete('/users/:id', requireAuth, requirePermission('users', 'delete'), async (req: AuthedRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const target = getUserProfileById(id);
+    const target = await getUserProfileById(id);
     if (!target) {
       res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
       return;
@@ -568,7 +612,7 @@ authAndAdminRouter.delete('/users/:id', requireAuth, requirePermission('users', 
       return;
     }
 
-    db.prepare(`DELETE FROM profiles WHERE id = ?`).run(id);
+    await deleteUser(id);
     logActivity(
       req,
       req.user!,
@@ -585,112 +629,27 @@ authAndAdminRouter.delete('/users/:id', requireAuth, requirePermission('users', 
 });
 
 // ======================== ROLES & PERMISSIONS MATRIX ========================
-authAndAdminRouter.get('/roles', requireAuth, requirePermission('users', 'view'), (_req, res) => {
+authAndAdminRouter.get('/roles', requireAuth, requirePermission('users', 'view'), async (_req, res) => {
   try {
-    const roles = db.prepare(`SELECT * FROM roles ORDER BY id ASC`).all() as Array<{
-      id: number;
-      code: RoleCode;
-      name: string;
-      description: string;
-      is_system: number;
-    }>;
-
-    const permsStmt = db.prepare(`
-      SELECT
-        perm.id AS permission_id,
-        perm.menu_key,
-        perm.menu_label,
-        COALESCE(rp.can_view, 0) AS can_view,
-        COALESCE(rp.can_create, 0) AS can_create,
-        COALESCE(rp.can_edit, 0) AS can_edit,
-        COALESCE(rp.can_delete, 0) AS can_delete,
-        COALESCE(rp.can_print, 0) AS can_print,
-        COALESCE(rp.can_download, 0) AS can_download
-      FROM permissions perm
-      LEFT JOIN role_permissions rp
-        ON rp.permission_id = perm.id AND rp.role_id = ?
-      ORDER BY perm.sort_order ASC
-    `);
-
-    const result = roles.map((role) => ({
-      ...role,
-      permissions: (permsStmt.all(role.id) as Array<Record<string, unknown>>).map((row) => ({
-        permission_id: Number(row.permission_id),
-        menu_key: String(row.menu_key),
-        menu_label: String(row.menu_label),
-        can_view: Boolean(row.can_view),
-        can_create: Boolean(row.can_create),
-        can_edit: Boolean(row.can_edit),
-        can_delete: Boolean(row.can_delete),
-        can_print: Boolean(row.can_print),
-        can_download: Boolean(row.can_download),
-      })),
-    }));
-
-    res.json({ roles: result });
+    const roles = await listRolesWithPermissions();
+    res.json({ roles });
   } catch (err) {
     console.error('List roles error:', err);
     res.status(500).json({ error: 'Gagal memuat daftar role dan hak akses.' });
   }
 });
 
-authAndAdminRouter.put('/roles/:id/permissions', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+authAndAdminRouter.put('/roles/:id/permissions', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
   try {
     const roleId = Number(req.params.id);
-    const role = db.prepare(`SELECT * FROM roles WHERE id = ?`).get(roleId) as
-      | { id: number; code: RoleCode; name: string }
-      | undefined;
-
+    const role = await getRoleById(roleId);
     if (!role) {
       res.status(404).json({ error: 'Role tidak ditemukan.' });
       return;
     }
 
     const matrix = Array.isArray(req.body?.permissions) ? req.body.permissions : [];
-    const upsert = db.prepare(`
-      INSERT INTO role_permissions (role_id, permission_id, can_view, can_create, can_edit, can_delete, can_print, can_download)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(role_id, permission_id) DO UPDATE SET
-        can_view = excluded.can_view,
-        can_create = excluded.can_create,
-        can_edit = excluded.can_edit,
-        can_delete = excluded.can_delete,
-        can_print = excluded.can_print,
-        can_download = excluded.can_download
-    `);
-
-    const tx = db.transaction(() => {
-      for (const item of matrix) {
-        const permId = Number(item.permission_id);
-        if (!permId) continue;
-        // Keep super_admin users & dashboard locked on
-        const permRow = db.prepare(`SELECT menu_key FROM permissions WHERE id = ?`).get(permId) as
-          | { menu_key: string }
-          | undefined;
-        if (!permRow) continue;
-
-        const isLoginSlides = permRow.menu_key === 'login_slides';
-        const forceFull =
-          role.code === 'super_admin' &&
-          (permRow.menu_key === 'users' ||
-            permRow.menu_key === 'dashboard' ||
-            permRow.menu_key === 'system_settings' ||
-            isLoginSlides);
-        const forceDisabled = role.code !== 'super_admin' && isLoginSlides;
-
-        upsert.run(
-          roleId,
-          permId,
-          forceDisabled ? 0 : forceFull ? 1 : item.can_view ? 1 : 0,
-          forceDisabled ? 0 : forceFull ? 1 : item.can_create ? 1 : 0,
-          forceDisabled ? 0 : forceFull ? 1 : item.can_edit ? 1 : 0,
-          forceDisabled ? 0 : forceFull ? 1 : item.can_delete ? 1 : 0,
-          forceDisabled ? 0 : forceFull ? 1 : item.can_print ? 1 : 0,
-          forceDisabled ? 0 : forceFull ? 1 : item.can_download ? 1 : 0
-        );
-      }
-    });
-    tx();
+    await updateRolePermissions(roleId, role.code, matrix);
 
     logActivity(
       req,
@@ -701,7 +660,8 @@ authAndAdminRouter.put('/roles/:id/permissions', requireAuth, requireSuperAdmin,
       role.id
     );
 
-    res.json({ ok: true, permissions: getRolePermissionMap(req.user!.role_id) });
+    const permissions = await getRolePermissionMap(req.user!.role_id);
+    res.json({ ok: true, permissions });
   } catch (err) {
     console.error('Update role permissions error:', err);
     res.status(500).json({ error: 'Gagal menyimpan pengaturan hak akses.' });
@@ -709,9 +669,9 @@ authAndAdminRouter.put('/roles/:id/permissions', requireAuth, requireSuperAdmin,
 });
 
 // ======================== SCHOOL SETTINGS ========================
-authAndAdminRouter.get('/settings/school', requireAuth, (_req, res) => {
+authAndAdminRouter.get('/settings/school', requireAuth, async (_req, res) => {
   try {
-    const school = db.prepare(`SELECT * FROM school_settings WHERE id = 1`).get() as SchoolSettings;
+    const school = await getSchoolSettings();
     res.json({ school });
   } catch (err) {
     console.error('Get school settings error:', err);
@@ -723,7 +683,7 @@ authAndAdminRouter.put(
   '/settings/school',
   requireAuth,
   requirePermission('school_settings', 'edit'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
       const fields = {
         school_name: String(req.body?.school_name || '').trim(),
@@ -746,29 +706,7 @@ authAndAdminRouter.put(
         return;
       }
 
-      db.prepare(`
-        UPDATE school_settings SET
-          school_name = ?, npsn = ?, address = ?, village = ?, district = ?,
-          regency = ?, province = ?, postal_code = ?, phone = ?, email = ?,
-          website = ?, principal_name = ?, principal_nip = ?, updated_at = datetime('now')
-        WHERE id = 1
-      `).run(
-        fields.school_name,
-        fields.npsn,
-        fields.address,
-        fields.village,
-        fields.district,
-        fields.regency,
-        fields.province,
-        fields.postal_code,
-        fields.phone,
-        fields.email,
-        fields.website,
-        fields.principal_name,
-        fields.principal_nip
-      );
-
-      const school = db.prepare(`SELECT * FROM school_settings WHERE id = 1`).get() as SchoolSettings;
+      const school = await updateSchoolSettings(fields);
       logActivity(req, req.user!, 'UPDATE_SCHOOL', 'school_settings', `Memperbarui identitas sekolah (${school.school_name}).`, 1);
       res.json({ school });
     } catch (err) {
@@ -779,9 +717,9 @@ authAndAdminRouter.put(
 );
 
 // ======================== APP SETTINGS & LOGOS ========================
-authAndAdminRouter.get('/settings/app', requireAuth, (_req, res) => {
+authAndAdminRouter.get('/settings/app', requireAuth, async (_req, res) => {
   try {
-    const appSettings = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
+    const appSettings = await getAppSettings();
     res.json({ appSettings });
   } catch (err) {
     console.error('Get app settings error:', err);
@@ -793,10 +731,10 @@ authAndAdminRouter.put(
   '/settings/app',
   requireAuth,
   requirePermission('system_settings', 'edit'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
-      const current = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
-      const validPos = (val: unknown, fallback: string) =>
+      const current = await getAppSettings();
+      const validPos = (val: unknown, fallback: 'left' | 'center' | 'right'): 'left' | 'center' | 'right' =>
         val === 'left' || val === 'center' || val === 'right' ? val : fallback;
       const clampSize = (val: unknown, fallback: number) => {
         const n = Number(val);
@@ -804,40 +742,24 @@ authAndAdminRouter.put(
       };
       const maxUploadMb = Math.min(50, Math.max(1, Number(req.body?.max_upload_mb ?? current.max_upload_mb) || 10));
 
-      db.prepare(`
-        UPDATE app_settings SET
-          app_name = ?,
-          app_subtitle = ?,
-          logo_kabupaten_size = ?,
-          logo_kabupaten_position = ?,
-          logo_school_size = ?,
-          logo_school_position = ?,
-          logo_app_size = ?,
-          logo_app_position = ?,
-          agenda_in_format = ?,
-          agenda_out_format = ?,
-          outgoing_number_format = ?,
-          max_upload_mb = ?,
-          allowed_mime_types = ?,
-          updated_at = datetime('now')
-        WHERE id = 1
-      `).run(
-        String(req.body?.app_name ?? current.app_name).trim() || current.app_name,
-        String(req.body?.app_subtitle ?? current.app_subtitle).trim() || current.app_subtitle,
-        clampSize(req.body?.logo_kabupaten_size, current.logo_kabupaten_size),
-        validPos(req.body?.logo_kabupaten_position, current.logo_kabupaten_position),
-        clampSize(req.body?.logo_school_size, current.logo_school_size),
-        validPos(req.body?.logo_school_position, current.logo_school_position),
-        clampSize(req.body?.logo_app_size, current.logo_app_size),
-        validPos(req.body?.logo_app_position, current.logo_app_position),
-        String(req.body?.agenda_in_format ?? current.agenda_in_format).trim() || current.agenda_in_format,
-        String(req.body?.agenda_out_format ?? current.agenda_out_format).trim() || current.agenda_out_format,
-        String(req.body?.outgoing_number_format ?? current.outgoing_number_format).trim() || current.outgoing_number_format,
-        maxUploadMb,
-        String(req.body?.allowed_mime_types ?? current.allowed_mime_types).trim() || current.allowed_mime_types
-      );
+      const appSettings = await updateAppSettings({
+        app_name: String(req.body?.app_name ?? current.app_name).trim() || current.app_name,
+        app_subtitle: String(req.body?.app_subtitle ?? current.app_subtitle).trim() || current.app_subtitle,
+        logo_kabupaten_size: clampSize(req.body?.logo_kabupaten_size, current.logo_kabupaten_size),
+        logo_kabupaten_position: validPos(req.body?.logo_kabupaten_position, current.logo_kabupaten_position),
+        logo_school_size: clampSize(req.body?.logo_school_size, current.logo_school_size),
+        logo_school_position: validPos(req.body?.logo_school_position, current.logo_school_position),
+        logo_app_size: clampSize(req.body?.logo_app_size, current.logo_app_size),
+        logo_app_position: validPos(req.body?.logo_app_position, current.logo_app_position),
+        agenda_in_format: String(req.body?.agenda_in_format ?? current.agenda_in_format).trim() || current.agenda_in_format,
+        agenda_out_format: String(req.body?.agenda_out_format ?? current.agenda_out_format).trim() || current.agenda_out_format,
+        outgoing_number_format:
+          String(req.body?.outgoing_number_format ?? current.outgoing_number_format).trim() || current.outgoing_number_format,
+        max_upload_mb: maxUploadMb,
+        allowed_mime_types:
+          String(req.body?.allowed_mime_types ?? current.allowed_mime_types).trim() || current.allowed_mime_types,
+      });
 
-      const appSettings = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
       logActivity(req, req.user!, 'UPDATE_SETTINGS', 'system_settings', 'Memperbarui konfigurasi sistem & penomoran surat.', 1);
       res.json({ appSettings });
     } catch (err) {
@@ -852,7 +774,7 @@ authAndAdminRouter.post(
   requireAuth,
   requirePermission('logo_settings', 'edit'),
   logoUpload.single('logo'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
       const slot = req.params.slot;
       if (slot !== 'kabupaten' && slot !== 'school' && slot !== 'app') {
@@ -860,7 +782,7 @@ authAndAdminRouter.post(
         return;
       }
 
-      const current = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
+      const current = await getAppSettings();
       const sizeCol =
         slot === 'kabupaten'
           ? 'logo_kabupaten_size'
@@ -880,7 +802,8 @@ authAndAdminRouter.post(
           ? 'logo_school_url'
           : 'logo_app_url';
 
-      let nextUrl = current[urlCol as keyof AppSettings] as string;
+      const prevUrl = current[urlCol as keyof AppSettings] as string;
+      let nextUrl = prevUrl;
       if (req.file) {
         const extMap: Record<string, string> = {
           'image/png': '.png',
@@ -890,13 +813,11 @@ authAndAdminRouter.post(
         };
         const ext = extMap[req.file.mimetype] || '.png';
         const fileName = `logo-${slot}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
-        const targetPath = path.resolve(LOGOS_UPLOAD_DIR, fileName);
-        if (!targetPath.startsWith(LOGOS_UPLOAD_DIR + path.sep)) {
-          res.status(400).json({ error: 'Lokasi penyimpanan logo tidak valid.' });
-          return;
-        }
-        fs.writeFileSync(targetPath, req.file.buffer);
+        await saveBinaryFile('logos', fileName, req.file.buffer, req.file.mimetype);
         nextUrl = `/api/public/logos/${fileName}`;
+        if (prevUrl && prevUrl.startsWith('/api/public/logos/')) {
+          await deleteBinaryFile('logos', path.basename(prevUrl));
+        }
       }
 
       const rawSize = Number(req.body?.size);
@@ -904,32 +825,19 @@ authAndAdminRouter.post(
         ? Math.min(140, Math.max(24, Math.round(rawSize)))
         : (current[sizeCol as keyof AppSettings] as number);
       const rawPos = req.body?.position;
-      const nextPos =
+      const nextPos: 'left' | 'center' | 'right' =
         rawPos === 'left' || rawPos === 'center' || rawPos === 'right'
           ? rawPos
-          : (current[posCol as keyof AppSettings] as string);
+          : (current[posCol as keyof AppSettings] as 'left' | 'center' | 'right');
 
-      if (slot === 'kabupaten') {
-        db.prepare(`
-          UPDATE app_settings
-          SET logo_kabupaten_url = ?, logo_kabupaten_size = ?, logo_kabupaten_position = ?, updated_at = datetime('now')
-          WHERE id = 1
-        `).run(nextUrl, nextSize, nextPos);
-      } else if (slot === 'school') {
-        db.prepare(`
-          UPDATE app_settings
-          SET logo_school_url = ?, logo_school_size = ?, logo_school_position = ?, updated_at = datetime('now')
-          WHERE id = 1
-        `).run(nextUrl, nextSize, nextPos);
-      } else {
-        db.prepare(`
-          UPDATE app_settings
-          SET logo_app_url = ?, logo_app_size = ?, logo_app_position = ?, updated_at = datetime('now')
-          WHERE id = 1
-        `).run(nextUrl, nextSize, nextPos);
-      }
+      const patch: Partial<Omit<AppSettings, 'id' | 'updated_at'>> =
+        slot === 'kabupaten'
+          ? { logo_kabupaten_url: nextUrl, logo_kabupaten_size: nextSize, logo_kabupaten_position: nextPos }
+          : slot === 'school'
+          ? { logo_school_url: nextUrl, logo_school_size: nextSize, logo_school_position: nextPos }
+          : { logo_app_url: nextUrl, logo_app_size: nextSize, logo_app_position: nextPos };
 
-      const appSettings = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
+      const appSettings = await updateAppSettings(patch);
       const labelMap = {
         kabupaten: 'Logo Kabupaten Sukamara',
         school: 'Logo SMPN 1 Sukamara',
@@ -945,14 +853,9 @@ authAndAdminRouter.post(
 );
 
 // ======================== LOGIN SHADOW SLIDES (SUPER ADMIN) ========================
-function getAllLoginSlides(): LoginSlide[] {
-  return db.prepare(`SELECT * FROM login_slides ORDER BY sort_order ASC, id ASC`).all() as LoginSlide[];
-}
-
-authAndAdminRouter.get('/settings/login-slides', requireAuth, requireSuperAdmin, (_req, res) => {
+authAndAdminRouter.get('/settings/login-slides', requireAuth, requireSuperAdmin, async (_req, res) => {
   try {
-    const slides = getAllLoginSlides();
-    const appSettings = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
+    const [slides, appSettings] = await Promise.all([listLoginSlides(false), getAppSettings()]);
     res.json({ slides, appSettings });
   } catch (err) {
     console.error('List login slides error:', err);
@@ -960,14 +863,15 @@ authAndAdminRouter.get('/settings/login-slides', requireAuth, requireSuperAdmin,
   }
 });
 
-authAndAdminRouter.put('/settings/login-slides/config', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+authAndAdminRouter.put('/settings/login-slides/config', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
   try {
-    const current = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
+    const current = await getAppSettings();
     const rawMode = req.body?.login_left_mode;
-    const mode = rawMode === 'shadow_slide' || rawMode === 'classic' ? rawMode : current.login_left_mode || 'shadow_slide';
+    const mode: 'shadow_slide' | 'classic' =
+      rawMode === 'shadow_slide' || rawMode === 'classic' ? rawMode : current.login_left_mode || 'shadow_slide';
 
     const rawShadow = req.body?.login_shadow_style;
-    const shadowStyle =
+    const shadowStyle: 'soft' | 'medium' | 'deep' =
       rawShadow === 'soft' || rawShadow === 'medium' || rawShadow === 'deep'
         ? rawShadow
         : current.login_shadow_style || 'medium';
@@ -977,13 +881,12 @@ authAndAdminRouter.put('/settings/login-slides/config', requireAuth, requireSupe
       ? Math.min(20, Math.max(3, Math.round(rawInterval)))
       : current.login_slide_interval || 5;
 
-    db.prepare(`
-      UPDATE app_settings
-      SET login_left_mode = ?, login_slide_interval = ?, login_shadow_style = ?, updated_at = datetime('now')
-      WHERE id = 1
-    `).run(mode, intervalSec, shadowStyle);
+    const appSettings = await updateAppSettings({
+      login_left_mode: mode,
+      login_slide_interval: intervalSec,
+      login_shadow_style: shadowStyle,
+    });
 
-    const appSettings = db.prepare(`SELECT * FROM app_settings WHERE id = 1`).get() as AppSettings;
     logActivity(
       req,
       req.user!,
@@ -999,7 +902,7 @@ authAndAdminRouter.put('/settings/login-slides/config', requireAuth, requireSupe
   }
 });
 
-authAndAdminRouter.put('/settings/login-slides/reorder', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+authAndAdminRouter.put('/settings/login-slides/reorder', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
   try {
     const orderedIds = Array.isArray(req.body?.ordered_ids)
       ? req.body.ordered_ids.map((v: unknown) => Number(v)).filter((v: number) => Number.isInteger(v) && v > 0)
@@ -1009,16 +912,9 @@ authAndAdminRouter.put('/settings/login-slides/reorder', requireAuth, requireSup
       return;
     }
 
-    const updateStmt = db.prepare(`UPDATE login_slides SET sort_order = ?, updated_at = datetime('now') WHERE id = ?`);
-    const tx = db.transaction(() => {
-      orderedIds.forEach((id: number, idx: number) => {
-        updateStmt.run(idx + 1, id);
-      });
-    });
-    tx();
-
+    const slides = await reorderLoginSlides(orderedIds);
     logActivity(req, req.user!, 'REORDER_LOGIN_SLIDES', 'login_slides', 'Memperbarui urutan foto slide halaman login.', null);
-    res.json({ slides: getAllLoginSlides() });
+    res.json({ slides });
   } catch (err) {
     console.error('Reorder login slides error:', err);
     res.status(500).json({ error: 'Gagal mengubah urutan slide.' });
@@ -1026,12 +922,13 @@ authAndAdminRouter.put('/settings/login-slides/reorder', requireAuth, requireSup
 });
 
 authAndAdminRouter.post('/settings/login-slides', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
-  slideUpload.single('image')(req, res, (uploadErr: unknown) => {
+  slideUpload.single('image')(req, res, async (uploadErr: unknown) => {
     if (uploadErr) {
       const msg = uploadErr instanceof Error ? uploadErr.message : 'Gagal mengunggah file foto slide.';
       res.status(400).json({ error: msg });
       return;
     }
+    let savedFileName: string | null = null;
     try {
       if (!req.file) {
         res.status(400).json({ error: 'Silakan pilih file foto (PNG, JPG, atau WEBP) terlebih dahulu.' });
@@ -1054,31 +951,23 @@ authAndAdminRouter.post('/settings/login-slides', requireAuth, requireSuperAdmin
       };
       const ext = extMap[req.file.mimetype] || '.jpg';
       const fileName = `slide-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
-      const targetPath = path.resolve(SLIDES_UPLOAD_DIR, fileName);
-      if (!targetPath.startsWith(SLIDES_UPLOAD_DIR + path.sep)) {
-        res.status(400).json({ error: 'Lokasi penyimpanan foto slide tidak valid.' });
-        return;
-      }
+      await saveBinaryFile('slides', fileName, req.file.buffer, req.file.mimetype);
+      savedFileName = fileName;
 
-      fs.writeFileSync(targetPath, req.file.buffer);
       const imageUrl = `/api/public/slides/${fileName}`;
+      const slide = await createLoginSlide({
+        title,
+        caption,
+        image_url: imageUrl,
+        file_path: fileName,
+        is_active: isActive,
+      });
 
-      const maxOrderRow = db.prepare(`SELECT COALESCE(MAX(sort_order), 0) AS max_order FROM login_slides`).get() as {
-        max_order: number;
-      };
-      const nextOrder = maxOrderRow.max_order + 1;
-
-      const result = db
-        .prepare(`
-          INSERT INTO login_slides (title, caption, image_url, file_path, sort_order, is_active)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `)
-        .run(title, caption, imageUrl, fileName, nextOrder, isActive);
-
-      const slide = db.prepare(`SELECT * FROM login_slides WHERE id = ?`).get(result.lastInsertRowid) as LoginSlide;
       logActivity(req, req.user!, 'CREATE_LOGIN_SLIDE', 'login_slides', `Menambahkan foto slide login "${title}".`, slide.id);
-      res.status(201).json({ slide, slides: getAllLoginSlides() });
+      const slides = await listLoginSlides(false);
+      res.status(201).json({ slide, slides });
     } catch (err) {
+      if (savedFileName) await deleteBinaryFile('slides', savedFileName);
       console.error('Create login slide error:', err);
       res.status(500).json({ error: 'Gagal menambahkan foto slide login.' });
     }
@@ -1086,15 +975,16 @@ authAndAdminRouter.post('/settings/login-slides', requireAuth, requireSuperAdmin
 });
 
 authAndAdminRouter.put('/settings/login-slides/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
-  slideUpload.single('image')(req, res, (uploadErr: unknown) => {
+  slideUpload.single('image')(req, res, async (uploadErr: unknown) => {
     if (uploadErr) {
       const msg = uploadErr instanceof Error ? uploadErr.message : 'Gagal mengunggah foto pengganti.';
       res.status(400).json({ error: msg });
       return;
     }
+    let savedFileName: string | null = null;
     try {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM login_slides WHERE id = ?`).get(id) as LoginSlide | undefined;
+      const existing = await getLoginSlideById(id);
       if (!existing) {
         res.status(404).json({ error: 'Foto slide tidak ditemukan.' });
         return;
@@ -1125,46 +1015,49 @@ authAndAdminRouter.put('/settings/login-slides/:id', requireAuth, requireSuperAd
         };
         const ext = extMap[req.file.mimetype] || '.jpg';
         const fileName = `slide-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${ext}`;
-        const targetPath = path.resolve(SLIDES_UPLOAD_DIR, fileName);
-        if (!targetPath.startsWith(SLIDES_UPLOAD_DIR + path.sep)) {
-          res.status(400).json({ error: 'Lokasi penyimpanan foto slide tidak valid.' });
-          return;
-        }
-        fs.writeFileSync(targetPath, req.file.buffer);
-        safeUnlinkSlide(existing.file_path);
+        await saveBinaryFile('slides', fileName, req.file.buffer, req.file.mimetype);
+        savedFileName = fileName;
         nextImageUrl = `/api/public/slides/${fileName}`;
         nextFilePath = fileName;
       }
 
-      db.prepare(`
-        UPDATE login_slides
-        SET title = ?, caption = ?, image_url = ?, file_path = ?, is_active = ?, updated_at = datetime('now')
-        WHERE id = ?
-      `).run(title, caption, nextImageUrl, nextFilePath, isActive, id);
+      const slide = await updateLoginSlide(id, {
+        title,
+        caption,
+        image_url: nextImageUrl,
+        file_path: nextFilePath,
+        is_active: isActive,
+      });
 
-      const slide = db.prepare(`SELECT * FROM login_slides WHERE id = ?`).get(id) as LoginSlide;
+      if (savedFileName && existing.file_path) {
+        await deleteBinaryFile('slides', existing.file_path);
+      }
+
       logActivity(req, req.user!, 'UPDATE_LOGIN_SLIDE', 'login_slides', `Memperbarui foto slide login "${title}".`, id);
-      res.json({ slide, slides: getAllLoginSlides() });
+      const slides = await listLoginSlides(false);
+      res.json({ slide, slides });
     } catch (err) {
+      if (savedFileName) await deleteBinaryFile('slides', savedFileName);
       console.error('Update login slide error:', err);
       res.status(500).json({ error: 'Gagal memperbarui foto slide login.' });
     }
   });
 });
 
-authAndAdminRouter.delete('/settings/login-slides/:id', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+authAndAdminRouter.delete('/settings/login-slides/:id', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
   try {
     const id = Number(req.params.id);
-    const existing = db.prepare(`SELECT * FROM login_slides WHERE id = ?`).get(id) as LoginSlide | undefined;
+    const existing = await getLoginSlideById(id);
     if (!existing) {
       res.status(404).json({ error: 'Foto slide tidak ditemukan.' });
       return;
     }
 
-    db.prepare(`DELETE FROM login_slides WHERE id = ?`).run(id);
-    safeUnlinkSlide(existing.file_path);
+    await deleteLoginSlide(id);
+    await deleteBinaryFile('slides', existing.file_path);
     logActivity(req, req.user!, 'DELETE_LOGIN_SLIDE', 'login_slides', `Menghapus foto slide login "${existing.title}".`, id);
-    res.json({ ok: true, slides: getAllLoginSlides() });
+    const slides = await listLoginSlides(false);
+    res.json({ ok: true, slides });
   } catch (err) {
     console.error('Delete login slide error:', err);
     res.status(500).json({ error: 'Gagal menghapus foto slide login.' });
@@ -1172,11 +1065,9 @@ authAndAdminRouter.delete('/settings/login-slides/:id', requireAuth, requireSupe
 });
 
 // ======================== CATEGORIES ========================
-authAndAdminRouter.get('/categories', requireAuth, (_req, res) => {
+authAndAdminRouter.get('/categories', requireAuth, async (_req, res) => {
   try {
-    const categories = db
-      .prepare(`SELECT * FROM letter_categories ORDER BY name ASC`)
-      .all();
+    const categories = await listCategories();
     res.json({ categories });
   } catch (err) {
     console.error('List categories error:', err);
@@ -1188,7 +1079,7 @@ authAndAdminRouter.post(
   '/categories',
   requireAuth,
   requirePermission('system_settings', 'edit'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
       const name = String(req.body?.name || '').trim();
       const rawCode = String(req.body?.code || '').trim();
@@ -1200,10 +1091,7 @@ authAndAdminRouter.post(
         return;
       }
 
-      const dupName = db
-        .prepare(`SELECT 1 FROM letter_categories WHERE lower(name) = lower(?)`)
-        .get(name);
-      if (dupName) {
+      if (await isCategoryNameTaken(name)) {
         res.status(409).json({ error: 'Kategori dengan nama tersebut sudah ada.' });
         return;
       }
@@ -1212,15 +1100,14 @@ authAndAdminRouter.post(
         rawCode ||
         `CAT-${Date.now().toString(36).toUpperCase()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-      const result = db
-        .prepare(`
-          INSERT INTO letter_categories (code, name, classification_code, description, is_active)
-          VALUES (?, ?, ?, ?, 1)
-        `)
-        .run(code, name, classificationCode, description);
+      const category = await createCategory({
+        code,
+        name,
+        classification_code: classificationCode,
+        description,
+      });
 
-      const category = db.prepare(`SELECT * FROM letter_categories WHERE id = ?`).get(result.lastInsertRowid);
-      logActivity(req, req.user!, 'CREATE_CATEGORY', 'system_settings', `Menambah kategori surat ${name}.`, Number(result.lastInsertRowid));
+      logActivity(req, req.user!, 'CREATE_CATEGORY', 'system_settings', `Menambah kategori surat ${name}.`, category.id);
       res.status(201).json({ category });
     } catch (err) {
       console.error('Create category error:', err);
@@ -1233,12 +1120,10 @@ authAndAdminRouter.put(
   '/categories/:id',
   requireAuth,
   requirePermission('system_settings', 'edit'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT code FROM letter_categories WHERE id = ?`).get(id) as
-        | { code: string }
-        | undefined;
+      const existing = await getCategoryById(id);
       if (!existing) {
         res.status(404).json({ error: 'Kategori tidak ditemukan.' });
         return;
@@ -1255,21 +1140,19 @@ authAndAdminRouter.put(
         return;
       }
 
-      const dupName = db
-        .prepare(`SELECT 1 FROM letter_categories WHERE lower(name) = lower(?) AND id != ?`)
-        .get(name, id);
-      if (dupName) {
+      if (await isCategoryNameTaken(name, id)) {
         res.status(409).json({ error: 'Kategori dengan nama tersebut sudah ada.' });
         return;
       }
 
-      db.prepare(`
-        UPDATE letter_categories
-        SET code = ?, name = ?, classification_code = ?, description = ?, is_active = ?
-        WHERE id = ?
-      `).run(code, name, classificationCode, description, isActive, id);
+      const category = await updateCategory(id, {
+        code,
+        name,
+        classification_code: classificationCode,
+        description,
+        is_active: isActive,
+      });
 
-      const category = db.prepare(`SELECT * FROM letter_categories WHERE id = ?`).get(id);
       logActivity(req, req.user!, 'UPDATE_CATEGORY', 'system_settings', `Memperbarui kategori surat ${name}.`, id);
       res.json({ category });
     } catch (err) {
@@ -1283,17 +1166,15 @@ authAndAdminRouter.delete(
   '/categories/:id',
   requireAuth,
   requirePermission('system_settings', 'edit'),
-  (req: AuthedRequest, res) => {
+  async (req: AuthedRequest, res) => {
     try {
       const id = Number(req.params.id);
-      const cat = db.prepare(`SELECT * FROM letter_categories WHERE id = ?`).get(id) as
-        | { id: number; code: string; name: string }
-        | undefined;
+      const cat = await getCategoryById(id);
       if (!cat) {
         res.status(404).json({ error: 'Kategori tidak ditemukan.' });
         return;
       }
-      db.prepare(`DELETE FROM letter_categories WHERE id = ?`).run(id);
+      await deleteCategory(id);
       logActivity(req, req.user!, 'DELETE_CATEGORY', 'system_settings', `Menghapus kategori surat ${cat.code} - ${cat.name}.`, id);
       res.json({ ok: true });
     } catch (err) {
@@ -1308,47 +1189,15 @@ authAndAdminRouter.get(
   '/activity-logs',
   requireAuth,
   requirePermission('activity_logs', 'view'),
-  (req, res) => {
+  async (req, res) => {
     try {
       const q = String(req.query.q || '').trim();
       const moduleFilter = String(req.query.module || '').trim();
       const page = Math.max(1, Number(req.query.page) || 1);
       const pageSize = Math.min(100, Math.max(5, Number(req.query.page_size) || 20));
-      const offset = (page - 1) * pageSize;
 
-      const conditions: string[] = [];
-      const params: unknown[] = [];
-
-      if (q) {
-        conditions.push(`(user_name LIKE ? OR action LIKE ? OR description LIKE ?)`);
-        const like = `%${q}%`;
-        params.push(like, like, like);
-      }
-      if (moduleFilter && moduleFilter !== 'all') {
-        conditions.push(`module = ?`);
-        params.push(moduleFilter);
-      }
-
-      const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-      const totalRow = db
-        .prepare(`SELECT COUNT(*) AS cnt FROM activity_logs ${whereClause}`)
-        .get(...params) as { cnt: number };
-
-      const items = db
-        .prepare(`
-          SELECT * FROM activity_logs
-          ${whereClause}
-          ORDER BY created_at DESC, id DESC
-          LIMIT ? OFFSET ?
-        `)
-        .all(...params, pageSize, offset);
-
-      res.json({
-        items,
-        total: totalRow.cnt,
-        page,
-        page_size: pageSize,
-      });
+      const data = await listActivityLogs({ q, module: moduleFilter, page, pageSize });
+      res.json(data);
     } catch (err) {
       console.error('Activity logs error:', err);
       res.status(500).json({ error: 'Gagal memuat riwayat aktivitas.' });
@@ -1357,25 +1206,9 @@ authAndAdminRouter.get(
 );
 
 // ======================== BACKUP & RESTORE (SUPER ADMIN) ========================
-authAndAdminRouter.get('/system/backup', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+authAndAdminRouter.get('/system/backup', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
   try {
-    const snapshot = {
-      exported_at: new Date().toISOString(),
-      schema_version: 1,
-      app: 'E-SIDARA SMPN 1 Sukamara',
-      tables: {
-        school_settings: db.prepare(`SELECT * FROM school_settings`).all(),
-        app_settings: db.prepare(`SELECT * FROM app_settings`).all(),
-        login_slides: db.prepare(`SELECT * FROM login_slides`).all(),
-        letter_categories: db.prepare(`SELECT * FROM letter_categories`).all(),
-        incoming_letters: db.prepare(`SELECT * FROM incoming_letters`).all(),
-        outgoing_letters: db.prepare(`SELECT * FROM outgoing_letters`).all(),
-        letter_agendas: db.prepare(`SELECT * FROM letter_agendas`).all(),
-        document_archives: db.prepare(`SELECT * FROM document_archives`).all(),
-        role_permissions: db.prepare(`SELECT * FROM role_permissions`).all(),
-      },
-    };
-
+    const snapshot = await exportBackupSnapshot();
     logActivity(req, req.user!, 'BACKUP_DB', 'system_settings', 'Mengunduh file backup database E-SIDARA (JSON).', null);
     res.setHeader('Content-Disposition', `attachment; filename="backup-esidara-${new Date().toISOString().slice(0, 10)}.json"`);
     res.json(snapshot);
@@ -1385,7 +1218,7 @@ authAndAdminRouter.get('/system/backup', requireAuth, requireSuperAdmin, (req: A
   }
 });
 
-authAndAdminRouter.post('/system/restore', requireAuth, requireSuperAdmin, (req: AuthedRequest, res) => {
+authAndAdminRouter.post('/system/restore', requireAuth, requireSuperAdmin, async (req: AuthedRequest, res) => {
   try {
     const backup = req.body;
     if (!backup || backup.schema_version !== 1 || !backup.tables) {
@@ -1393,144 +1226,7 @@ authAndAdminRouter.post('/system/restore', requireAuth, requireSuperAdmin, (req:
       return;
     }
 
-    const tables = backup.tables;
-    const tx = db.transaction(() => {
-      db.prepare(`DELETE FROM document_archives`).run();
-      db.prepare(`DELETE FROM letter_agendas`).run();
-      db.prepare(`DELETE FROM incoming_letters`).run();
-      db.prepare(`DELETE FROM outgoing_letters`).run();
-
-      if (Array.isArray(tables.letter_categories) && tables.letter_categories.length > 0) {
-        db.prepare(`DELETE FROM letter_categories`).run();
-        const ins = db.prepare(`
-          INSERT INTO letter_categories (id, code, name, classification_code, description, is_active, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const c of tables.letter_categories) {
-          ins.run(c.id, c.code, c.name, c.classification_code ?? '', c.description ?? '', c.is_active ?? 1, c.created_at ?? new Date().toISOString());
-        }
-      }
-
-      if (Array.isArray(tables.school_settings) && tables.school_settings[0]) {
-        const s = tables.school_settings[0];
-        db.prepare(`
-          UPDATE school_settings SET
-            school_name = ?, npsn = ?, address = ?, village = ?, district = ?,
-            regency = ?, province = ?, postal_code = ?, phone = ?, email = ?,
-            website = ?, principal_name = ?, principal_nip = ?, updated_at = datetime('now')
-          WHERE id = 1
-        `).run(
-          s.school_name, s.npsn, s.address, s.village, s.district,
-          s.regency, s.province, s.postal_code, s.phone, s.email,
-          s.website ?? '', s.principal_name, s.principal_nip
-        );
-      }
-
-      if (Array.isArray(tables.incoming_letters)) {
-        const ins = db.prepare(`
-          INSERT INTO incoming_letters (
-            id, letter_number, agenda_number, letter_date, received_date, sender, subject,
-            category_id, disposition, priority, status, notes, file_path, file_name, file_mime, file_size,
-            created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const r of tables.incoming_letters) {
-          ins.run(
-            r.id, r.letter_number, r.agenda_number, r.letter_date, r.received_date, r.sender, r.subject,
-            r.category_id ?? null, r.disposition ?? '', r.priority ?? 'biasa', r.status ?? 'diterima', r.notes ?? '',
-            r.file_path ? path.basename(String(r.file_path)) : null,
-            r.file_name ? path.basename(String(r.file_name)) : null,
-            r.file_mime ?? null, r.file_size ?? null,
-            req.user!.id, r.created_at ?? new Date().toISOString(), r.updated_at ?? new Date().toISOString()
-          );
-        }
-      }
-
-      if (Array.isArray(tables.outgoing_letters)) {
-        const ins = db.prepare(`
-          INSERT INTO outgoing_letters (
-            id, letter_number, agenda_number, letter_date, recipient, subject,
-            category_id, signer_name, priority, status, notes, file_path, file_name, file_mime, file_size,
-            created_by, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const r of tables.outgoing_letters) {
-          ins.run(
-            r.id, r.letter_number, r.agenda_number, r.letter_date, r.recipient, r.subject,
-            r.category_id ?? null, r.signer_name ?? '', r.priority ?? 'biasa', r.status ?? 'terkirim', r.notes ?? '',
-            r.file_path ? path.basename(String(r.file_path)) : null,
-            r.file_name ? path.basename(String(r.file_name)) : null,
-            r.file_mime ?? null, r.file_size ?? null,
-            req.user!.id, r.created_at ?? new Date().toISOString(), r.updated_at ?? new Date().toISOString()
-          );
-        }
-      }
-
-      if (Array.isArray(tables.letter_agendas)) {
-        const ins = db.prepare(`
-          INSERT INTO letter_agendas (
-            id, letter_type, letter_id, agenda_number, letter_number, recorded_date, letter_date,
-            party, subject, category_id, created_by, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const r of tables.letter_agendas) {
-          ins.run(
-            r.id, r.letter_type, r.letter_id, r.agenda_number, r.letter_number, r.recorded_date, r.letter_date,
-            r.party, r.subject, r.category_id ?? null, req.user!.id, r.created_at ?? new Date().toISOString()
-          );
-        }
-      }
-
-      if (Array.isArray(tables.document_archives)) {
-        const ins = db.prepare(`
-          INSERT INTO document_archives (
-            id, archive_code, letter_type, letter_id, category_id, classification_code,
-            cabinet_location, shelf_location, folder_box, retention_years,
-            file_path, file_name, file_mime, file_size, notes, archived_by, archived_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const r of tables.document_archives) {
-          ins.run(
-            r.id, r.archive_code, r.letter_type, r.letter_id, r.category_id ?? null, r.classification_code ?? '',
-            r.cabinet_location ?? 'Lemari A', r.shelf_location ?? 'Rak 1', r.folder_box ?? 'Ordner 01',
-            r.retention_years ?? 5,
-            r.file_path ? path.basename(String(r.file_path)) : null,
-            r.file_name ? path.basename(String(r.file_name)) : null,
-            r.file_mime ?? null, r.file_size ?? null,
-            r.notes ?? '', req.user!.id, r.archived_at ?? new Date().toISOString(), r.updated_at ?? new Date().toISOString()
-          );
-        }
-      }
-
-      if (Array.isArray(tables.login_slides) && tables.login_slides.length > 0) {
-        db.prepare(`DELETE FROM login_slides`).run();
-        const ins = db.prepare(`
-          INSERT INTO login_slides (id, title, caption, image_url, file_path, sort_order, is_active, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `);
-        for (const sl of tables.login_slides) {
-          const safeFilePath = sl.file_path ? path.basename(String(sl.file_path)) : null;
-          const imgUrl = String(sl.image_url || '');
-          const safeUrl =
-            imgUrl.startsWith('/api/public/slides/') || imgUrl.startsWith('/src/assets/images/')
-              ? imgUrl
-              : '/src/assets/images/slide_gedung_sekolah_1796955175775.jpg';
-          ins.run(
-            sl.id,
-            String(sl.title || 'Slide Login'),
-            String(sl.caption || ''),
-            safeUrl,
-            safeFilePath,
-            Number(sl.sort_order ?? 0),
-            sl.is_active ? 1 : 0,
-            sl.created_at ?? new Date().toISOString(),
-            sl.updated_at ?? new Date().toISOString()
-          );
-        }
-      }
-    });
-
-    tx();
+    await restoreBackupSnapshot(backup.tables, req.user!.id);
     logActivity(req, req.user!, 'RESTORE_DB', 'system_settings', 'Memulihkan database E-SIDARA dari file backup JSON.', null);
     res.json({ ok: true, message: 'Pemulihan database berhasil dilakukan.' });
   } catch (err) {
